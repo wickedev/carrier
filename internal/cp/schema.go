@@ -6,6 +6,9 @@ package cp
 // carries password_hash from the beginning, github_user_id is nullable, and
 // the partial unique index on account(email) is part of the bootstrap.
 //
+// The run table is NOT a BFF port: it is new in plan 02 Phase U3 (execution
+// records for the automation surface — see runs.go).
+//
 // Type conventions (identical SQL runs on SQLite and Postgres):
 //   - Primary keys: TEXT ids (as in the BFF — no SERIAL anywhere).
 //   - Timestamps:   TEXT, UTC RFC 3339 (see Now()). No DB-side defaults —
@@ -200,4 +203,19 @@ CREATE TABLE IF NOT EXISTS org_plugin_allowlist (
   org_id TEXT NOT NULL,
   plugin_name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  session_id TEXT,
+  trigger_source TEXT NOT NULL,
+  trigger_ref TEXT,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  cost_usd REAL,
+  outcome_json TEXT
+);
+CREATE INDEX IF NOT EXISTS run_project_created_idx
+  ON run (project_id, created_at);
 `
