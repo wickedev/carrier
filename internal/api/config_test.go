@@ -367,3 +367,72 @@ func TestAssemblyMergesOrgAndProjectIntoSessionOptions(t *testing.T) {
 		t.Errorf("permissions = %+v, want [%+v]", opts.Permissions, want)
 	}
 }
+
+// Toggling the secret flag WITHOUT sending a value must re-code the stored
+// value to match the new flag — otherwise plaintext gets marked secret (and
+// fed to Decrypt) or ciphertext gets exposed as the plain value. Codex review
+// caught the original port (and the BFF, config.ts:378-386) desyncing here.
+func TestEnvSecretToggleWithoutValueRecodesStored(t *testing.T) {
+	a, ts, _, _ := newControlPlane(t)
+	cookie, orgID := loginDev(t, ts)
+
+	// plain → secret: stored value must become ciphertext that decrypts back.
+	code, body := request(t, ts, "POST", "/api/orgs/"+orgID+"/config/env", cookie,
+		`{"key":"FLIP","value":"keep-me","secret":false}`)
+	if code != 201 {
+		t.Fatalf("create = %d %s", code, body)
+	}
+	id := decode[map[string]any](t, body)["id"].(string)
+
+	code, body = request(t, ts, "PATCH", "/api/orgs/"+orgID+"/config/env/"+id, cookie,
+		`{"secret":true}`)
+	if code != 200 {
+		t.Fatalf("patch secret=true = %d %s", code, body)
+	}
+	dto := decode[map[string]any](t, body)
+	if dto["value"] != "" || dto["secret"] != true || dto["hasValue"] != true {
+		t.Errorf("after plain→secret: %+v", dto)
+	}
+	var stored string
+	if err := a.db.QueryRow(a.db.Rebind(
+		`SELECT value_enc FROM config_env WHERE id = ?`), id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == "keep-me" {
+		t.Fatal("stored value still plaintext after secret=true")
+	}
+	if dec, err := a.crypto.Decrypt(stored); err != nil || dec != "keep-me" {
+		t.Fatalf("stored value does not decrypt to original: %q %v", dec, err)
+	}
+
+	// secret → plain: stored value must become the original plaintext again.
+	code, body = request(t, ts, "PATCH", "/api/orgs/"+orgID+"/config/env/"+id, cookie,
+		`{"secret":false}`)
+	if code != 200 {
+		t.Fatalf("patch secret=false = %d %s", code, body)
+	}
+	dto = decode[map[string]any](t, body)
+	if dto["value"] != "keep-me" || dto["secret"] != false {
+		t.Errorf("after secret→plain: %+v", dto)
+	}
+	if err := a.db.QueryRow(a.db.Rebind(
+		`SELECT value_enc FROM config_env WHERE id = ?`), id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "keep-me" {
+		t.Fatalf("stored = %q, want plaintext keep-me", stored)
+	}
+
+	// no-op PATCH (same flag, no value) leaves the stored value untouched.
+	if code, body = request(t, ts, "PATCH", "/api/orgs/"+orgID+"/config/env/"+id, cookie,
+		`{"secret":false}`); code != 200 {
+		t.Fatalf("noop patch = %d %s", code, body)
+	}
+	if err := a.db.QueryRow(a.db.Rebind(
+		`SELECT value_enc FROM config_env WHERE id = ?`), id).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != "keep-me" {
+		t.Fatalf("noop patch changed stored value: %q", stored)
+	}
+}

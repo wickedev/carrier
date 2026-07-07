@@ -95,9 +95,9 @@ var hookEvents = map[string]bool{
 // bodies, columns, and DTOs.
 
 type configKind struct {
-	kind string // route segment
+	kind  string // route segment
 	table string
-	cols []string
+	cols  []string
 	// parseCreate validates a create body → column map (nil on failure).
 	// enabledRequired mirrors Zod: every Create*Schema requires `enabled`
 	// EXCEPT env (EnvVarSchema has no enabled field; config.ts:341-344
@@ -593,16 +593,20 @@ func (a *API) handleConfigPatch(desc configKind, scope, paramName string) http.H
 		if v, ok := fieldBool(body, "enabled"); ok {
 			updates["enabled"] = boolInt(v)
 		}
-		// env: (re)encrypt a changed value under the EFFECTIVE secret flag —
-		// the body's if present, else the current row's (config.ts:378-386).
+		// env: keep the stored value and the secret flag consistent.
 		if desc.kind == "env" {
+			curSecret := rowBool(cur, "secret")
+			newSecret, secretChanged := fieldBool(body, "secret")
+			effective := curSecret
+			if secretChanged {
+				effective = newSecret
+			}
 			if value, ok := fieldString(body, "value", false); ok {
-				isSecret := rowBool(cur, "secret")
-				if v, ok := fieldBool(body, "secret"); ok {
-					isSecret = v
-				}
+				// A provided value is (re)encrypted under the EFFECTIVE flag —
+				// the body's if present, else the current row's
+				// (config.ts:378-386).
 				stored := value
-				if isSecret {
+				if effective {
 					enc, err := a.crypto.Encrypt(value)
 					if err != nil {
 						writeError(w, http.StatusInternalServerError, "encrypt failed")
@@ -611,6 +615,27 @@ func (a *API) handleConfigPatch(desc configKind, scope, paramName string) http.H
 					stored = enc
 				}
 				updates["value_enc"] = stored
+			} else if secretChanged && newSecret != curSecret {
+				// Flag flip WITHOUT a value: re-code the stored value so the
+				// flag and the stored form cannot desync — otherwise plaintext
+				// gets served as ciphertext to Decrypt (assembly breaks) or
+				// ciphertext gets exposed as the plain value. The BFF carried
+				// this same latent bug (config.ts:378-386 only handled bodies
+				// with a value); fixed here rather than ported.
+				if stored := rowStr(cur, "value_enc"); stored != "" {
+					recoded := stored
+					var err error
+					if newSecret {
+						recoded, err = a.crypto.Encrypt(stored)
+					} else {
+						recoded, err = a.crypto.Decrypt(stored)
+					}
+					if err != nil {
+						writeError(w, http.StatusInternalServerError, "recode failed")
+						return
+					}
+					updates["value_enc"] = recoded
+				}
 			}
 		}
 		if len(updates) > 0 {
