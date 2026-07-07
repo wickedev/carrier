@@ -153,15 +153,29 @@ func (a *API) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Assemble the effective per-session config (org⊕project config_* +
+	// installed plugins → SessionOptions, secrets resolved) exactly as the BFF
+	// spread assembleSessionConfig into createSession (projects.ts:350-362).
+	// planMode is the assembled model-params planMode OR the request body's
+	// (projects.ts:353).
+	opts, asmPlanMode, err := a.assembleSessionOptions(ctx, p)
+	if err != nil {
+		_ = os.RemoveAll(wcPath)
+		writeError(w, http.StatusInternalServerError, "config assembly failed")
+		return
+	}
+	planMode := asmPlanMode || body.PlanMode
+	opts.Cwd = wcPath
+	opts.PlanMode = planMode
+
 	// Open the Flight in-process with cwd = the per-session working copy
-	// (projects.ts:356-362, minus the HTTP hop). Config assembly (org⊕project
-	// config_* → SessionOptions) is U4; planMode comes from the request only.
+	// (projects.ts:356-362, minus the HTTP hop).
 	//
 	// Unlike the BFF — which stored a row with a null carrier id and healed
 	// later — a failed Open fails the create: resume-on-demand can only revive
 	// sids the Store has seen, and an in-process Open failing means the
 	// runtime itself can't build engines, which no retry-at-input fixes.
-	sid, err := a.rt.Open(ctx, a.tenant, server.SessionOptions{Cwd: wcPath, PlanMode: body.PlanMode})
+	sid, err := a.rt.Open(ctx, a.tenant, opts)
 	if err != nil {
 		_ = os.RemoveAll(wcPath) // best-effort: don't leak the fork
 		writeError(w, openStatus(err), "session open failed: "+err.Error())
@@ -177,7 +191,7 @@ func (a *API) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
 		`INSERT INTO session (id, project_id, title, status, plan_mode, created_by, archived, working_copy_path, working_branch, created_at)
 		 VALUES (?, ?, ?, 'running', ?, ?, 0, ?, ?, ?)`),
-		sid, p.ID, title, boolInt(body.PlanMode), acct.ID, wcPath, branch, now,
+		sid, p.ID, title, boolInt(planMode), acct.ID, wcPath, branch, now,
 	); err != nil {
 		writeError(w, http.StatusInternalServerError, "session insert failed")
 		return
@@ -194,7 +208,7 @@ func (a *API) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, sessionDTO{
 		ID: sid, ProjectID: p.ID, Title: title, Status: "running",
-		PlanMode: body.PlanMode, CreatedAt: now,
+		PlanMode: planMode, CreatedAt: now,
 	})
 }
 
@@ -204,7 +218,7 @@ func (a *API) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	acct := AccountFrom(ctx)
-	sess, _, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	sess, proj, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "session lookup failed")
 		return
@@ -233,7 +247,7 @@ func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 		// the Flight ended). Resume-on-demand over the same working copy,
 		// then retry ONCE — the same shape as the BFF's stale-id heal + retry
 		// (sessions.ts:143-149).
-		if rerr := a.resumeSession(ctx, sess); rerr != nil {
+		if rerr := a.resumeSession(ctx, sess, proj); rerr != nil {
 			// The runtime genuinely can't revive the session — the BFF's
 			// "carrier unreachable" analogue (sessions.ts:130,147).
 			writeError(w, http.StatusServiceUnavailable, "carrier_unavailable")
@@ -264,12 +278,21 @@ func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 //   - No new id is persisted (the BFF stored the fresh carrier id,
 //     projects.ts:143-148): resume rebuilds a Flight for the SAME sid, which
 //     is the whole point of the unification.
-func (a *API) resumeSession(ctx context.Context, sess *sessionRow) error {
+//   - The revived Flight carries the SAME assembled options as a fresh
+//     create: ensureCarrierSession also assembled the config and spread it
+//     into createSession (projects.ts:131-139), so the resumed session sees
+//     the current org⊕project config, plugins, and secrets. planMode is the
+//     assembled planMode OR the session row's (projects.ts:132).
+func (a *API) resumeSession(ctx context.Context, sess *sessionRow, proj *projectRow) error {
 	_, err, _ := a.resume.Do(sess.ID, func() (any, error) {
-		_, err := a.rt.Open(ctx, a.tenant, server.SessionOptions{
-			Resume: sess.ID,
-			Cwd:    sess.WorkingCopyPath,
-		})
+		opts, asmPlanMode, err := a.assembleSessionOptions(ctx, proj)
+		if err != nil {
+			return nil, err
+		}
+		opts.Resume = sess.ID
+		opts.Cwd = sess.WorkingCopyPath
+		opts.PlanMode = asmPlanMode || sess.PlanMode
+		_, err = a.rt.Open(ctx, a.tenant, opts)
 		if err != nil && !errors.Is(err, server.ErrSessionLive) {
 			return nil, err
 		}
@@ -394,6 +417,8 @@ func (a *API) onSessionEnd(sid string) {
 			fmt.Fprintf(os.Stderr, "carrier: api: session-end %s: finish run %s: %v\n", sid, id, err)
 		}
 	}
+	// Persist the session's cumulative usage (plan 02 U4 step 3, usage.go).
+	a.recordSessionUsage(ctx, sid)
 }
 
 // openStatus maps Server.Open's typed errors onto /api status codes — the

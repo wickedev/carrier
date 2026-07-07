@@ -112,11 +112,14 @@ func (f *fakeRuntime) openCount() int {
 
 // ── harness ──────────────────────────────────────────────────────────────────
 
-// newControlPlane is newTestAPI plus the U3 wiring: a fake runtime and a
-// t.TempDir()-rooted workspace attached under tenant "default".
+// newControlPlane is newTestAPI plus the U3/U4 wiring: a fake runtime, a
+// t.TempDir()-rooted workspace attached under tenant "default", and a
+// t.TempDir()-rooted plugin artifact store.
 func newControlPlane(t *testing.T) (*API, *httptest.Server, *fakeRuntime, string) {
 	t.Helper()
-	a, ts := newTestAPI(t, devConfig())
+	cfg := devConfig()
+	cfg.PluginArtifactsRoot = filepath.Join(t.TempDir(), "plugin-artifacts")
+	a, ts := newTestAPI(t, cfg)
 	fake := newFakeRuntime()
 	root := t.TempDir()
 	a.AttachRuntime(fake, &cp.Workspace{Root: root}, "default")

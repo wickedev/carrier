@@ -169,3 +169,118 @@ func (a *API) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, toProjectDTO(p))
 }
+
+// ── permission rules (projects.ts:400-455) — ported in U4 because config
+// assembly attaches them to every session (assembly.go). GET requires
+// membership; POST/DELETE require a manager. ──────────────────────────────────
+
+// permissionRuleDTO is the contract PermissionRuleSchema (index.ts:228-233).
+type permissionRuleDTO struct {
+	ID      string `json:"id"`
+	Action  string `json:"action"`
+	Pattern string `json:"pattern"`
+	Effect  string `json:"effect"`
+}
+
+// handleListPermissions is GET /api/projects/{id}/permissions
+// (projects.ts:401-419).
+func (a *API) handleListPermissions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, _, err := a.resolveProject(ctx, AccountFrom(ctx).ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	rows, err := a.db.QueryContext(ctx, a.db.Rebind(
+		`SELECT id, action, pattern, effect FROM permission_rule WHERE project_id = ?`), p.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "permission lookup failed")
+		return
+	}
+	defer rows.Close()
+	out := []permissionRuleDTO{}
+	for rows.Next() {
+		var d permissionRuleDTO
+		if err := rows.Scan(&d.ID, &d.Action, &d.Pattern, &d.Effect); err != nil {
+			writeError(w, http.StatusInternalServerError, "permission scan failed")
+			return
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		writeError(w, http.StatusInternalServerError, "permission lookup failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleCreatePermission is POST /api/projects/{id}/permissions
+// (projects.ts:421-439): source is always "user" for API-created rules.
+func (a *API) handleCreatePermission(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, role, err := a.resolveProject(ctx, AccountFrom(ctx).ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	var body struct {
+		Action  string `json:"action"`
+		Pattern string `json:"pattern"`
+		Effect  string `json:"effect"`
+	}
+	if err := readJSON(r, &body); err != nil || body.Action == "" ||
+		(body.Effect != "allow" && body.Effect != "deny" && body.Effect != "ask") {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	id := newID()
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`INSERT INTO permission_rule (id, project_id, action, pattern, effect, source)
+		 VALUES (?, ?, ?, ?, ?, 'user')`),
+		id, p.ID, body.Action, body.Pattern, body.Effect,
+	); err != nil {
+		writeError(w, http.StatusInternalServerError, "permission insert failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, permissionRuleDTO{
+		ID: id, Action: body.Action, Pattern: body.Pattern, Effect: body.Effect,
+	})
+}
+
+// handleDeletePermission is DELETE /api/projects/{id}/permissions/{ruleId}
+// (projects.ts:441-455); idempotent, scoped by project id.
+func (a *API) handleDeletePermission(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	p, role, err := a.resolveProject(ctx, AccountFrom(ctx).ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`DELETE FROM permission_rule WHERE id = ? AND project_id = ?`),
+		r.PathValue("ruleId"), p.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "permission delete failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}

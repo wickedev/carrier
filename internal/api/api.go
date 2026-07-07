@@ -48,21 +48,38 @@ type Config struct {
 	DevUserEmail    string
 	DevUserPassword string
 
+	// ConfigSecretKey derives the AES-256-GCM key encrypting secret config
+	// env values at rest (crypto.go). Env name kept from the BFF:
+	// CONFIG_SECRET_KEY (config.ts:54-57), including its fixed dev default
+	// when unset — production must override it.
+	ConfigSecretKey string
+	// PluginArtifactsRoot is the content-addressed plugin artifact store
+	// directory (artifacts.go). Env name kept from the BFF:
+	// PLUGIN_ARTIFACTS_ROOT (config.ts:58-61); main defaults it to
+	// dataDir()/plugins per plan 02 U4.
+	PluginArtifactsRoot string
+
 	// Github overrides the OAuth provider (tests inject a stub). Nil → the
 	// real GitHub endpoints via golang.org/x/oauth2.
 	Github GithubProvider
 }
 
+// devConfigSecretKey is the BFF's fixed dev-only fallback for
+// CONFIG_SECRET_KEY (config.ts:54-57).
+const devConfigSecretKey = "carrier-dev-config-secret-key!!32"
+
 // ConfigFromEnv reads the auth configuration from the environment, keeping
 // the BFF's env names for the GitHub app and dev user.
 func ConfigFromEnv() Config {
 	return Config{
-		CookieSecret:       os.Getenv("CARRIER_COOKIE_SECRET"),
-		SecureCookies:      os.Getenv("CARRIER_COOKIE_SECURE") == "true",
-		GithubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
-		GithubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
-		DevUserEmail:       os.Getenv("DEV_USER_EMAIL"),
-		DevUserPassword:    os.Getenv("DEV_USER_PASSWORD"),
+		CookieSecret:        os.Getenv("CARRIER_COOKIE_SECRET"),
+		SecureCookies:       os.Getenv("CARRIER_COOKIE_SECURE") == "true",
+		GithubClientID:      os.Getenv("GITHUB_CLIENT_ID"),
+		GithubClientSecret:  os.Getenv("GITHUB_CLIENT_SECRET"),
+		DevUserEmail:        os.Getenv("DEV_USER_EMAIL"),
+		DevUserPassword:     os.Getenv("DEV_USER_PASSWORD"),
+		ConfigSecretKey:     os.Getenv("CONFIG_SECRET_KEY"),
+		PluginArtifactsRoot: os.Getenv("PLUGIN_ARTIFACTS_ROOT"),
 	}
 }
 
@@ -72,6 +89,13 @@ type API struct {
 	cfg    Config
 	secret []byte
 	github GithubProvider
+
+	// crypto encrypts secret config env values at rest (plan 02 Phase U4);
+	// artifacts is the content-addressed plugin WASM store; usageIdx (optional,
+	// SetUsageIndex) prices sessions at end time from the Store's metadata.
+	crypto    *configCrypto
+	artifacts *artifactStore
+	usageIdx  UsageIndex
 
 	// Runtime wiring (plan 02 Phase U3), set by AttachRuntime: the in-process
 	// session runtime, the workspace manager, and the tenant string used for
@@ -102,7 +126,18 @@ func New(db *cp.DB, cfg Config) *API {
 	if gh == nil {
 		gh = NewGithubOAuth(cfg.GithubClientID, cfg.GithubClientSecret)
 	}
-	return &API{db: db, cfg: cfg, secret: secret, github: gh}
+	configSecret := cfg.ConfigSecretKey
+	if configSecret == "" {
+		// The BFF's dev default (config.ts:54-57): boots without env, but
+		// production must set CONFIG_SECRET_KEY.
+		configSecret = devConfigSecretKey
+		fmt.Fprintln(os.Stderr, "carrier: CONFIG_SECRET_KEY not set; using the fixed dev default — set it for production deployments")
+	}
+	return &API{
+		db: db, cfg: cfg, secret: secret, github: gh,
+		crypto:    newConfigCrypto(configSecret),
+		artifacts: &artifactStore{root: cfg.PluginArtifactsRoot},
+	}
 }
 
 // Handler returns the /api/* mux. Routes mirror the BFF's auth surface
@@ -141,6 +176,42 @@ func (a *API) Handler() http.Handler {
 	authed("GET /api/sessions/{id}/events", a.handleSessionEvents)
 	authed("GET /api/projects/{id}/runs", a.handleListRuns)
 	authed("GET /api/runs/{id}", a.handleGetRun)
+
+	// Marketplace registry (routes/marketplace.ts) + the publisher registry
+	// (plan 02 U4 — the BFF seeded publishers directly, no HTTP surface).
+	authed("GET /api/marketplace/publishers", a.handleListPublishers)
+	authed("POST /api/marketplace/publishers", a.handleCreatePublisher)
+	authed("GET /api/marketplace/plugins", a.handleMarketplaceSearch)
+	authed("POST /api/marketplace/plugins", a.handleMarketplacePublish)
+	authed("GET /api/marketplace/plugins/{name}/versions", a.handleMarketplaceVersions)
+	authed("GET /api/marketplace/plugins/{name}/{version}", a.handleMarketplaceVersion)
+
+	// Plugin installs at both scopes (routes/plugin-install.ts).
+	for _, sc := range []struct{ base, scope, param string }{
+		{"/api/orgs/{org}", "org", "org"},
+		{"/api/projects/{id}", "project", "id"},
+	} {
+		authed("GET "+sc.base+"/plugins", a.handleListInstalls(sc.scope, sc.param))
+		authed("POST "+sc.base+"/plugins", a.handleInstallPlugin(sc.scope, sc.param))
+		authed("PATCH "+sc.base+"/plugins/{installId}", a.handlePatchInstall(sc.scope, sc.param))
+		authed("DELETE "+sc.base+"/plugins/{installId}", a.handleUninstallPlugin(sc.scope, sc.param))
+	}
+
+	// Config CRUD + model params at both scopes (routes/config.ts).
+	a.registerConfigRoutes(authed, "/api/orgs/{org}", "org", "org")
+	a.registerConfigRoutes(authed, "/api/projects/{id}", "project", "id")
+
+	// Project permission rules (projects.ts:400-455) — ported in U4 because
+	// config assembly attaches them to every session.
+	authed("GET /api/projects/{id}/permissions", a.handleListPermissions)
+	authed("POST /api/projects/{id}/permissions", a.handleCreatePermission)
+	authed("DELETE /api/projects/{id}/permissions/{ruleId}", a.handleDeletePermission)
+
+	// Usage rollups (orgs.ts:42-59, projects.ts:388-398, sessions.ts:274-279 —
+	// persisted here, plan 02 U4 step 3).
+	authed("GET /api/orgs/{org}/usage", a.handleOrgUsage)
+	authed("GET /api/projects/{id}/usage", a.handleProjectUsage)
+	authed("GET /api/sessions/{id}/usage", a.handleSessionUsage)
 	return mux
 }
 

@@ -7,7 +7,9 @@ package cp
 // the partial unique index on account(email) is part of the bootstrap.
 //
 // The run table is NOT a BFF port: it is new in plan 02 Phase U3 (execution
-// records for the automation surface — see runs.go).
+// records for the automation surface — see runs.go). The usage table is also
+// new (plan 02 Phase U4 step 3): the BFF's UsageStore (usage.ts) was
+// in-memory only — a known gap this table closes (see usage.go).
 //
 // Type conventions (identical SQL runs on SQLite and Postgres):
 //   - Primary keys: TEXT ids (as in the BFF — no SERIAL anywhere).
@@ -203,6 +205,19 @@ CREATE TABLE IF NOT EXISTS org_plugin_allowlist (
   org_id TEXT NOT NULL,
   plugin_name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS usage (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  model TEXT NOT NULL DEFAULT '',
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_org_created_idx
+  ON usage (org_id, created_at);
 CREATE TABLE IF NOT EXISTS run (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL,

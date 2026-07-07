@@ -271,7 +271,13 @@ func serve() error {
 		return err
 	}
 	defer cpdb.Close()
-	browser := api.New(cpdb, api.ConfigFromEnv())
+	apiCfg := api.ConfigFromEnv()
+	// Plugin artifact store (plan 02 Phase U4): PLUGIN_ARTIFACTS_ROOT env (BFF
+	// name kept) or dataDir()/plugins.
+	if apiCfg.PluginArtifactsRoot == "" {
+		apiCfg.PluginArtifactsRoot = filepath.Join(dataDir(), "plugins")
+	}
+	browser := api.New(cpdb, apiCfg)
 	if err := browser.SeedDevUser(); err != nil {
 		return fmt.Errorf("seed dev user: %w", err)
 	}
