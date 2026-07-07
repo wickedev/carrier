@@ -436,3 +436,60 @@ func TestEnvSecretToggleWithoutValueRecodesStored(t *testing.T) {
 		t.Fatalf("noop patch changed stored value: %q", stored)
 	}
 }
+
+// Rows already desynced by the pre-fix bug must be healed, not bricked, by a
+// flag flip: whether the stored form is encrypted is decided by decryptability
+// under our key, not by the (possibly wrong) current flag.
+func TestEnvSecretToggleHealsCorruptedRows(t *testing.T) {
+	a, ts, _, _ := newControlPlane(t)
+	cookie, orgID := loginDev(t, ts)
+
+	seed := func(key, storedValue string, secretFlag int) string {
+		t.Helper()
+		id := newID()
+		if _, err := a.db.Exec(a.db.Rebind(
+			`INSERT INTO config_env (id, scope, owner_id, key, value_enc, secret)
+			 VALUES (?, 'org', ?, ?, ?, ?)`),
+			id, orgID, key, storedValue, secretFlag); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	storedOf := func(id string) string {
+		t.Helper()
+		var s string
+		if err := a.db.QueryRow(a.db.Rebind(
+			`SELECT value_enc FROM config_env WHERE id = ?`), id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	// Corruption A: plaintext stored but flagged secret (old toggle path).
+	// secret→plain must NOT 500 on the failed decrypt — pass through.
+	idA := seed("CORRUPT_A", "im-plaintext", 1)
+	code, body := request(t, ts, "PATCH", "/api/orgs/"+orgID+"/config/env/"+idA, cookie,
+		`{"secret":false}`)
+	if code != 200 {
+		t.Fatalf("heal A = %d %s, want 200", code, body)
+	}
+	if got := storedOf(idA); got != "im-plaintext" {
+		t.Fatalf("heal A stored = %q, want passthrough plaintext", got)
+	}
+
+	// Corruption B: ciphertext stored but flagged plain. plain→secret must NOT
+	// double-encrypt — flag flip only.
+	enc, err := a.crypto.Encrypt("real-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB := seed("CORRUPT_B", enc, 0)
+	code, body = request(t, ts, "PATCH", "/api/orgs/"+orgID+"/config/env/"+idB, cookie,
+		`{"secret":true}`)
+	if code != 200 {
+		t.Fatalf("heal B = %d %s, want 200", code, body)
+	}
+	if dec, err := a.crypto.Decrypt(storedOf(idB)); err != nil || dec != "real-secret" {
+		t.Fatalf("heal B stored decrypts to %q (%v), want real-secret (no double encryption)", dec, err)
+	}
+}

@@ -622,17 +622,27 @@ func (a *API) handleConfigPatch(desc configKind, scope, paramName string) http.H
 				// ciphertext gets exposed as the plain value. The BFF carried
 				// this same latent bug (config.ts:378-386 only handled bodies
 				// with a value); fixed here rather than ported.
+				//
+				// The recode is self-healing for rows already desynced by the
+				// pre-fix bug: whether the STORED form is encrypted is decided
+				// by whether it decrypts under our key (AES-GCM auth makes a
+				// false positive cryptographically implausible), not by the
+				// possibly-wrong current flag. So ciphertext-marked-plain is
+				// not double-encrypted and plaintext-marked-secret passes
+				// through instead of failing the whole PATCH.
 				if stored := rowStr(cur, "value_enc"); stored != "" {
+					dec, decErr := a.crypto.Decrypt(stored)
+					isEncrypted := decErr == nil
 					recoded := stored
-					var err error
-					if newSecret {
-						recoded, err = a.crypto.Encrypt(stored)
-					} else {
-						recoded, err = a.crypto.Decrypt(stored)
-					}
-					if err != nil {
-						writeError(w, http.StatusInternalServerError, "recode failed")
-						return
+					if newSecret && !isEncrypted {
+						enc, err := a.crypto.Encrypt(stored)
+						if err != nil {
+							writeError(w, http.StatusInternalServerError, "encrypt failed")
+							return
+						}
+						recoded = enc
+					} else if !newSecret && isEncrypted {
+						recoded = dec
 					}
 					updates["value_enc"] = recoded
 				}
