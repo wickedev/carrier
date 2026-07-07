@@ -54,6 +54,12 @@ type triggerSpec struct {
 	Event   string       `json:"event"`   // "issues" or "issues.labeled" ("/" also accepted); "" = any
 	Filters []filterSpec `json:"filters"` // ALL must pass (AND)
 	Dedup   string       `json:"dedup"`   // "field/window", e.g. "delivery/24h" or "fingerprint/1h"
+	// Cron is the 5-field schedule (or "@daily"/etc) for a time-triggered
+	// automation. It is honored only when Source=="cron" (the cron scheduler in
+	// cron.go filters ListEnabledAutomations on that source); it is ignored for
+	// webhook routing. Kept on triggerSpec — not a separate column — so the admin
+	// UI writes one JSON contract for every trigger kind.
+	Cron string `json:"cron"`
 }
 
 // filterSpec is one payload predicate. Key is a dotted path into the payload
@@ -231,14 +237,11 @@ func (a *API) setOutcome(ctx context.Context, id, outcome string, automationID *
 
 // ── run creation (system actor; same pieces as handleCreateSession) ───────────
 
-// createAutomationRun forks an isolated working copy, assembles the session
-// options, layers the automation's playbook + policy on top, opens the Flight,
-// inserts the session row, records the webhook-triggered run, and injects the
-// rendered playbook prompt as the first turn. Returns the run id.
+// createAutomationRun handles a WEBHOOK-triggered run: it resolves the
+// automation's project (system actor — no membership gate), parses the playbook,
+// renders the prompt from the delivery payload, and delegates the fork → open →
+// session-row → run-row → first-turn sequence to launchRun. Returns the run id.
 func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp.Delivery, payload map[string]any) (string, error) {
-	if a.rt == nil || a.ws == nil {
-		return "", fmt.Errorf("runtime unavailable")
-	}
 	p, err := a.projectByID(ctx, auto.ProjectID)
 	if err != nil {
 		return "", fmt.Errorf("project lookup: %w", err)
@@ -246,15 +249,89 @@ func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp
 	if p == nil {
 		return "", fmt.Errorf("project %s not found", auto.ProjectID)
 	}
-	if p.Archived {
-		return "", fmt.Errorf("project %s archived", p.ID)
-	}
-
 	var pb playbookSpec
 	if auto.PlaybookJSON != "" {
 		if err := json.Unmarshal([]byte(auto.PlaybookJSON), &pb); err != nil {
 			return "", fmt.Errorf("parse playbook: %w", err)
 		}
+	}
+	autoID := auto.ID
+	return a.launchRun(ctx, runLaunch{
+		project:       p,
+		playbook:      pb,
+		policy:        auto.Policy,
+		triggerSource: cp.TriggerWebhook,
+		triggerRef:    deriveTriggerRef(payload, dl),
+		prompt:        renderPrompt(pb.Prompt, payload, dl),
+		createdBy:     "system:automation:" + auto.ID,
+		title:         "Automation: " + auto.Name,
+		automationID:  &autoID,
+	})
+}
+
+// createCronRun handles a CRON-triggered run: the same launch path as a webhook
+// run but with no delivery/payload (template vars render empty) and
+// trigger_source=cron. Returns the run id.
+func (a *API) createCronRun(ctx context.Context, auto cp.Automation) (string, error) {
+	p, err := a.projectByID(ctx, auto.ProjectID)
+	if err != nil {
+		return "", fmt.Errorf("project lookup: %w", err)
+	}
+	if p == nil {
+		return "", fmt.Errorf("project %s not found", auto.ProjectID)
+	}
+	var pb playbookSpec
+	if auto.PlaybookJSON != "" {
+		if err := json.Unmarshal([]byte(auto.PlaybookJSON), &pb); err != nil {
+			return "", fmt.Errorf("parse playbook: %w", err)
+		}
+	}
+	autoID := auto.ID
+	return a.launchRun(ctx, runLaunch{
+		project:       p,
+		playbook:      pb,
+		policy:        auto.Policy,
+		triggerSource: cp.TriggerCron,
+		triggerRef:    "cron:" + auto.ID,
+		prompt:        renderPrompt(pb.Prompt, map[string]any{}, cp.Delivery{}),
+		createdBy:     "system:cron:" + auto.ID,
+		title:         "Cron: " + auto.Name,
+		automationID:  &autoID,
+	})
+}
+
+// runLaunch parameterizes the shared headless-run sequence. project must already
+// be resolved by the caller (each trigger source authorizes differently: a
+// webhook/cron system actor via projectByID, a /v1/runs api-key via
+// projectInOrg). playbook carries the per-run overrides; the remaining fields
+// name the run row's provenance.
+type runLaunch struct {
+	project       *projectRow
+	playbook      playbookSpec
+	policy        string
+	triggerSource string
+	triggerRef    string  // "" → NULL trigger_ref
+	prompt        string  // first turn; "" (or whitespace) → no turn submitted
+	createdBy     string  // session.created_by sentinel (audit)
+	title         string  // session title
+	automationID  *string // nil for /v1/runs (no automation)
+}
+
+// launchRun is the single fork → assemble → open → session-row → run-row →
+// first-turn sequence shared by every automatic run creator (webhook, cron, and
+// the /v1/runs program API). It does NOT reimplement Server.Open — it calls
+// a.rt.Open exactly like handleCreateSession — and it is the ONLY place that
+// sequence lives, so the three callers cannot drift.
+func (a *API) launchRun(ctx context.Context, rl runLaunch) (string, error) {
+	if a.rt == nil || a.ws == nil {
+		return "", fmt.Errorf("runtime unavailable")
+	}
+	p := rl.project
+	if p == nil {
+		return "", fmt.Errorf("project not found")
+	}
+	if p.Archived {
+		return "", fmt.Errorf("project %s archived", p.ID)
 	}
 
 	// Fork an isolated working copy (never the base) — same as handleCreateSession.
@@ -273,6 +350,7 @@ func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp
 	opts.PlanMode = asmPlanMode
 
 	// Playbook overrides layered onto the assembled options.
+	pb := rl.playbook
 	if pb.System != "" {
 		opts.System = pb.System
 	}
@@ -292,7 +370,7 @@ func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp
 	// TODO(plan 03/04): pb.CostCap is not plumbed — SessionOptions has no cost
 	// ceiling and the runtime enforces none; wiring it needs a server-side budget
 	// field (out of scope for internal/api). Recorded on the struct for Phase 4.
-	applyPolicy(auto.Policy, &opts)
+	applyPolicy(rl.policy, &opts)
 
 	sid, err := a.rt.Open(ctx, a.tenant, opts)
 	if err != nil {
@@ -302,46 +380,42 @@ func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp
 
 	now := nowFn()
 	branch := "carrier/" + forkID
-	// System actor: no account owns this session. created_by is a sentinel (the
-	// column is a free-text TEXT NOT NULL with no FK), naming the automation that
-	// spawned it for auditing.
-	createdBy := "system:automation:" + auto.ID
-	title := "Automation: " + auto.Name
 	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
 		`INSERT INTO session (id, project_id, title, status, plan_mode, created_by, archived, working_copy_path, working_branch, created_at)
 		 VALUES (?, ?, ?, 'running', ?, ?, 0, ?, ?, ?)`),
-		sid, p.ID, title, boolInt(opts.PlanMode), createdBy, wcPath, branch, now,
+		sid, p.ID, rl.title, boolInt(opts.PlanMode), rl.createdBy, wcPath, branch, now,
 	); err != nil {
 		return "", fmt.Errorf("session insert: %w", err)
 	}
 
 	runID := newID()
-	triggerRef := deriveTriggerRef(payload, dl)
-	autoID := auto.ID
+	var triggerRef *string
+	if rl.triggerRef != "" {
+		triggerRef = &rl.triggerRef
+	}
 	if err := a.db.CreateRun(ctx, cp.Run{
 		ID: runID, ProjectID: p.ID, SessionID: &sid,
-		TriggerSource: cp.TriggerWebhook, TriggerRef: &triggerRef,
+		TriggerSource: rl.triggerSource, TriggerRef: triggerRef,
 		Status:    cp.RunRunning,
 		CreatedAt: now, StartedAt: &now,
-		AutomationID: &autoID,
+		AutomationID: rl.automationID,
 	}); err != nil {
 		return "", fmt.Errorf("run insert: %w", err)
 	}
 
-	// Inject the rendered playbook prompt as the first turn. The prompt IS the
-	// work — without it the session sits idle and onSessionEnd would finalize the
-	// run as succeeded, so a webhook could be marked delivered without ever
-	// starting work. On submit failure, mark the run failed (terminal, so
-	// onSessionEnd skips it) and interrupt the session, then return the runID
-	// with an error: the caller records a terminal outcome (a run row exists —
-	// do not re-process, which would orphan this one).
-	if prompt := renderPrompt(pb.Prompt, payload, dl); strings.TrimSpace(prompt) != "" {
-		if err := a.rt.SubmitTurn(ctx, sid, prompt, false, server.TurnOptions{}); err != nil {
+	// Inject the prompt as the first turn. The prompt IS the work — without it the
+	// session sits idle and onSessionEnd would finalize the run as succeeded. On
+	// submit failure, mark the run failed (terminal, so onSessionEnd skips it) and
+	// interrupt the session, then return the runID with an error: the caller
+	// records a terminal outcome (a run row exists — do not re-process, which
+	// would orphan this one).
+	if strings.TrimSpace(rl.prompt) != "" {
+		if err := a.rt.SubmitTurn(ctx, sid, rl.prompt, false, server.TurnOptions{}); err != nil {
 			if serr := a.db.SetRunStatus(ctx, runID, cp.RunFailed); serr != nil {
-				fmt.Fprintf(os.Stderr, "carrier: webhook: route: mark run %s failed: %v\n", runID, serr)
+				fmt.Fprintf(os.Stderr, "carrier: run: mark run %s failed: %v\n", runID, serr)
 			}
 			_ = a.rt.Interrupt(ctx, sid)
-			return runID, fmt.Errorf("submit playbook prompt: %w", err)
+			return runID, fmt.Errorf("submit prompt: %w", err)
 		}
 	}
 	return runID, nil

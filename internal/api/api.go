@@ -260,6 +260,11 @@ func (a *API) Handler() http.Handler {
 	authed("GET /api/orgs/{org}/usage", a.handleOrgUsage)
 	authed("GET /api/projects/{id}/usage", a.handleProjectUsage)
 	authed("GET /api/sessions/{id}/usage", a.handleSessionUsage)
+
+	// Trigger-layer admin surface (plan 03 Phase 4): automations, webhook
+	// sources, deliveries log, dry-run, and api keys. Same cookie-auth +
+	// manager-gate style as config.go (see admin.go).
+	a.registerAdminRoutes(authed)
 	return mux
 }
 
