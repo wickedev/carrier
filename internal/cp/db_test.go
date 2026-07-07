@@ -1,6 +1,8 @@
 package cp
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -240,4 +242,60 @@ func TestRebind(t *testing.T) {
 			t.Errorf("postgres Rebind(%q) = %q, want %q", tt.in, got, tt.wantPG)
 		}
 	}
+}
+
+// A database created before run.automation_id existed must gain the column on
+// Open — CREATE TABLE IF NOT EXISTS cannot add it, so migrate() must. Simulates
+// an existing deployment upgrading into plan 03 phase 1.
+func TestMigrateAddsAutomationIDToLegacyRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "carrier.db")
+
+	// Hand-build a legacy run table WITHOUT automation_id, then a bootstrap
+	// no-ops over it (IF NOT EXISTS), leaving the old shape — the exact upgrade
+	// scenario.
+	raw, err := sql.Open("sqlite", path+"?"+sqlitePragmas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE run (
+		id TEXT PRIMARY KEY, project_id TEXT NOT NULL, session_id TEXT,
+		trigger_source TEXT NOT NULL, trigger_ref TEXT, status TEXT NOT NULL,
+		created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+		cost_usd REAL, outcome_json TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO run (id, project_id, trigger_source, status, created_at)
+		VALUES ('r1','p1','manual','running','2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+
+	// Open runs bootstrap (no-op on run) then migrate (adds the column).
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open (upgrade): %v", err)
+	}
+	defer db.Close()
+
+	has, err := db.hasColumn("run", "automation_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !has {
+		t.Fatal("automation_id not added to legacy run table")
+	}
+	// Existing row survived and reads back with a NULL automation_id.
+	got, ok, err := db.GetRun(context.Background(), "r1")
+	if err != nil || !ok {
+		t.Fatalf("GetRun legacy row: ok=%v err=%v", ok, err)
+	}
+	if got.AutomationID != nil {
+		t.Fatalf("legacy row automation_id = %v, want nil", got.AutomationID)
+	}
+	// migrate is idempotent: a second Open must not error.
+	db2, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open (second) = %v", err)
+	}
+	db2.Close()
 }
