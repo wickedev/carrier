@@ -201,15 +201,24 @@ func (a *API) routeDelivery(ctx context.Context, id string) {
 	}
 
 	runID, err := a.createAutomationRun(ctx, *matched, dl, payload)
-	if err != nil {
-		// Leave the outcome NULL: carrier owns re-processing (Phase 2), so a
-		// transient failure (fork/open) is retried by restart recovery rather
-		// than silently dropped.
-		fmt.Fprintf(os.Stderr, "carrier: webhook: route: automation %s run creation for delivery %s: %v\n", matched.ID, id, err)
+	autoID := matched.ID
+	if runID != "" {
+		// A run row exists — record a terminal outcome even if the prompt submit
+		// failed (createAutomationRun already marked that run failed). Re-processing
+		// would fork a second session and orphan this one, so never leave NULL once
+		// a run exists.
+		a.setOutcome(ctx, id, "run:"+runID, &autoID)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "carrier: webhook: route: automation %s run %s failed to start for delivery %s: %v\n", matched.ID, runID, id, err)
+		}
 		return
 	}
-	autoID := matched.ID
-	a.setOutcome(ctx, id, "run:"+runID, &autoID)
+	if err != nil {
+		// No run was created (fork/open failed before any row). Leave the outcome
+		// NULL: carrier owns re-processing (Phase 2), so a transient failure is
+		// retried by restart recovery rather than silently dropped.
+		fmt.Fprintf(os.Stderr, "carrier: webhook: route: automation %s run creation for delivery %s: %v\n", matched.ID, id, err)
+	}
 }
 
 // setOutcome records a terminal classification, logging (but not surfacing) a
@@ -319,12 +328,20 @@ func (a *API) createAutomationRun(ctx context.Context, auto cp.Automation, dl cp
 		return "", fmt.Errorf("run insert: %w", err)
 	}
 
-	// Inject the rendered playbook prompt as the first turn so the session starts
-	// working immediately. The run already exists; a submit failure is logged but
-	// not fatal (onSessionEnd still finalizes the run).
+	// Inject the rendered playbook prompt as the first turn. The prompt IS the
+	// work — without it the session sits idle and onSessionEnd would finalize the
+	// run as succeeded, so a webhook could be marked delivered without ever
+	// starting work. On submit failure, mark the run failed (terminal, so
+	// onSessionEnd skips it) and interrupt the session, then return the runID
+	// with an error: the caller records a terminal outcome (a run row exists —
+	// do not re-process, which would orphan this one).
 	if prompt := renderPrompt(pb.Prompt, payload, dl); strings.TrimSpace(prompt) != "" {
 		if err := a.rt.SubmitTurn(ctx, sid, prompt, false, server.TurnOptions{}); err != nil {
-			fmt.Fprintf(os.Stderr, "carrier: webhook: route: submit playbook prompt to session %s: %v\n", sid, err)
+			if serr := a.db.SetRunStatus(ctx, runID, cp.RunFailed); serr != nil {
+				fmt.Fprintf(os.Stderr, "carrier: webhook: route: mark run %s failed: %v\n", runID, serr)
+			}
+			_ = a.rt.Interrupt(ctx, sid)
+			return runID, fmt.Errorf("submit playbook prompt: %w", err)
 		}
 	}
 	return runID, nil
