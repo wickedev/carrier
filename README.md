@@ -58,32 +58,39 @@ internal/mcp/        stdlib MCP client (stdio + in-process), tool namespacing
 internal/hook/       typed return-new middleware lifecycle hooks
 internal/subagent/   child-Flight spawning, bounded fan-out, depth limit
 internal/obs/        cache-aware cost accounting, span tracer, decision audit
-internal/server/     HTTP + SSE surface, per-session fan-out hub, tenant auth
+internal/server/     HTTP + SSE surface (/v1), per-session fan-out hub, tenant auth
+internal/cp/         control-plane store (SQLite/Postgres) + workspace provisioning
+internal/api/        browser control plane (/api): cookie auth, orgs/projects/
+                     sessions/runs, plugin marketplace, config assembly, usage
+internal/webui/      embedded web SPA (go:embed) with client-route fallback
 ```
 
 ## Local development
 
-The whole stack — Carrier runtime + BFF + web app — boots with one command:
+The whole stack — the unified Carrier server (Go, `/v1` machine API + `/api`
+browser control plane) + web app — boots with one command:
 
 ```sh
 make dev
 ```
 
-It installs deps (Go + web), then starts all three on "3"-prefixed ports (so they
+It installs deps (Go + web), then starts both on "3"-prefixed ports (so they
 dodge the usual defaults), killing anything already holding a port before it
 (re)starts:
 
-| Service          | URL                       |
-| ---------------- | ------------------------- |
-| Web (Vite)       | http://localhost:35173    |
-| BFF (Hono)       | http://localhost:38787    |
-| Carrier runtime  | http://localhost:39099    |
+| Service                    | URL                       |
+| -------------------------- | ------------------------- |
+| Web (Vite)                 | http://localhost:35173    |
+| Carrier (unified server)   | http://localhost:39099    |
 
-Open **http://localhost:35173**; `Ctrl-C` tears the whole stack down. The database
-is embedded PGlite (persisted under `.carrier-dev/`, gitignored) — there is no
-separate database port. Override any port inline (`make dev WEB_PORT=45173`), drop
-a root `.env` for real GitHub App / `ANTHROPIC_API_KEY` credentials, and use
-`make kill` / `make clean` to free the ports / wipe local state.
+Open **http://localhost:35173**; `Ctrl-C` tears the whole stack down. The
+control-plane database is embedded SQLite (persisted under `.carrier-dev/data`,
+gitignored) — there is no separate database port. Override any port inline
+(`make dev WEB_PORT=45173`), drop a root `.env` for real GitHub App /
+`ANTHROPIC_API_KEY` credentials, and use `make kill` / `make clean` to free the
+ports / wipe local state. `make build` produces the single release binary
+(`bin/carrier`, web SPA embedded) — see `docs/architecture.md` and
+`docs/persistence.md`.
 
 ### LLM auth for local dev (Codex BYOS — no API key)
 

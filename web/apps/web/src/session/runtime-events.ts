@@ -13,8 +13,8 @@ import {
  * runtime's `/v1` event DTO directly (internal/server/server.go `eventDTO`,
  * json tags: seq, kind, text, tool_call_id, name, is_error, req_id, tool,
  * resource, reason, prompt, choices, title, …). The mapping below is a
- * field-for-field port of the BFF normalizer this replaces
- * (web/apps/bff/src/carrier.ts `normalizeEvent`).
+ * field-for-field port of the retired TS BFF's `normalizeEvent` adapter,
+ * which this module replaces.
  */
 
 /** The raw runtime SSE frame (mirror of internal/server eventDTO json tags). */

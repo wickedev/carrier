@@ -194,7 +194,7 @@ export interface PromoteResult {
 const PromoteResultSchema: Parser<PromoteResult> = {
   parse(input: unknown): PromoteResult {
     const o = (input ?? {}) as Record<string, unknown>;
-    // The BFF returns `pullRequestUrl`; accept `prUrl` too for forward-compat.
+    // The server returns `pullRequestUrl`; accept `prUrl` too for forward-compat.
     const url =
       typeof o.pullRequestUrl === "string"
         ? o.pullRequestUrl
@@ -275,7 +275,7 @@ const InstallationListSchema = arrayOf(InstallationSchema);
 // ── Configuration (agents / skills / MCP / context / hooks / env / model) ─────
 //
 // All config kinds live at two scopes — an Org-level shared layer and a
-// Project-level layer. The BFF exposes identical CRUD shapes under either
+// Project-level layer. The server exposes identical CRUD shapes under either
 // `/orgs/:owner/config/<kind>` or `/projects/:owner/config/<kind>`, plus a
 // singleton model-params row under `/config/model`. We keep one typed entry per
 // kind that pairs the entity schema with its create/update input types so the
@@ -302,7 +302,7 @@ const CONFIG_SCHEMAS: { [K in ConfigKind]: Parser<ConfigKindMap[K]["entity"]> } 
   env: EnvVarSchema,
 };
 
-/** Base path for a (scope, owner) pair — the BFF resolves slug or id for owner. */
+/** Base path for a (scope, owner) pair — the server resolves slug or id for owner. */
 function configBase(scope: ConfigScope, ownerKey: string): string {
   const seg = scope === "org" ? "orgs" : "projects";
   return `/${seg}/${encodeURIComponent(ownerKey)}/config`;

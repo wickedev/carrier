@@ -11,7 +11,6 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@carrier/carrier-client": "workspace:*",
     "@carrier/contract": "workspace:*",
     "@carrier/ui": "workspace:*",
     "@codemirror/lang-javascript": "^6.2.2",

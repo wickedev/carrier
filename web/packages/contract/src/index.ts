@@ -1,6 +1,7 @@
-// @carrier/contract — the single source of truth for BFF request/response shapes
-// and the session event stream. Both apps/web and apps/bff import these zod
-// schemas and the types inferred from them.
+// @carrier/contract — the single source of truth for the control-plane
+// request/response shapes and the session event stream. apps/web imports these
+// zod schemas and the types inferred from them; the Go server (internal/api)
+// mirrors the same shapes on the wire.
 import { z } from "zod";
 
 // ── Identity & org ────────────────────────────────────────────────────────────
@@ -130,7 +131,7 @@ export const FileDiffSchema = z.object({
 });
 export type FileDiff = z.infer<typeof FileDiffSchema>;
 
-// ── Session event stream (mirrors Carrier StreamEvent, BFF-normalized) ────────
+// ── Session event stream (Carrier StreamEvent, camelCase-normalized) ─────────
 
 export const SessionEventSchema = z.discriminatedUnion("kind", [
   z.object({ seq: z.number(), kind: z.literal("text"), text: z.string() }),
@@ -240,8 +241,9 @@ export type PermissionRule = z.infer<typeof PermissionRuleSchema>;
 // carries a `scope` discriminator + the owning id (`orgId` or `projectId`); the
 // effective config for a session is the org layer merged with the project layer
 // (project wins on name collision). These are the single source of truth shared
-// by the BFF (storage + REST) and the web UI; the BFF also assembles them into
-// the SessionConfig handed to Carrier at session creation.
+// by the server (storage + REST, internal/api) and the web UI; the server also
+// assembles them into the SessionConfig handed to the runtime at session
+// creation (internal/api/assembly.go).
 
 export const ConfigScopeSchema = z.enum(["org", "project"]);
 export type ConfigScope = z.infer<typeof ConfigScopeSchema>;
@@ -353,10 +355,10 @@ export const CreateEnvVarSchema = EnvVarSchema.omit({
 });
 
 /**
- * The fully-resolved per-session configuration the BFF assembles (org⊕project,
- * enabled-only, secrets resolved) and sends to Carrier on session creation. This
- * mirrors the Carrier `POST /v1/sessions` JSON body (snake_cased on the wire by
- * the carrier-client) — it is the contract between the BFF and the runtime.
+ * The fully-resolved per-session configuration the server assembles (org⊕project,
+ * enabled-only, secrets resolved) when a session is created. This mirrors the
+ * runtime's `POST /v1/sessions` JSON body (snake_cased on the wire) — it is the
+ * contract between the control plane and the runtime.
  */
 export const SessionConfigSchema = z.object({
   context: z.string().optional(),

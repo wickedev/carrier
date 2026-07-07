@@ -37,7 +37,13 @@
 
 ---
 
-## Phase U1 — 컨트롤 플레인 스토어 기반 (`internal/cp`)
+> **상태 (2026-07-08)**: U1–U6 전부 완료. 커밋 — U1 `0d3680c` (+fix `32f09e2`) ·
+> U2 `e71c1f0` (+fix `6e5665b`) · U3a `ce38c78` (+fix `24c8fab`) · U3b `9f3488e` ·
+> U4 `d9b4158` (+`2441c76`, `c9a8c85`, `42aa149`, `55141cf`) · U5 `0f6a026` ·
+> U6a `cedf1f7` (API 표면 갭 마감) · U6b(BFF 삭제 + docs/architecture.md·persistence.md
+> + .env.example 최종 + 재시작 리허설)는 이 문서 갱신과 같은 커밋.
+
+## Phase U1 — 컨트롤 플레인 스토어 기반 (`internal/cp`) ✅ (0d3680c)
 
 1. 새 패키지 `internal/cp`: `Open(databaseURL string) (*DB, error)` —
    - 빈 값 → SQLite 파일 `filepath.Join(dataDir(), "carrier.db")` (modernc, `_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)`)
@@ -49,7 +55,7 @@
 
 검증: `go build/vet/test ./internal/cp/...` · 같은 파일 2회 Open 멱등 · grep `database/sql` 외 드라이버 직접 사용 없음.
 
-## Phase U2 — 인증 포트 (`internal/cp/auth` + `/api/auth/*`)
+## Phase U2 — 인증 포트 (`internal/cp/auth` + `/api/auth/*`) ✅ (e71c1f0)
 
 1. 서명 쿠키 세션: `crypto.ts`의 의미를 Go로 (HMAC-SHA256, `CARRIER_COOKIE_SECRET` env, 미설정 시 랜덤+경고 — dev 편의).
 2. GitHub OAuth: `golang.org/x/oauth2` + `GITHUB_CLIENT_ID/SECRET` (BFF와 같은 env 이름 유지). callback → account upsert(+personal org 자동 생성 — BFF `seedAccount` 시맨틱 참조) → 쿠키 발급.
@@ -58,7 +64,7 @@
 
 검증: httptest로 dev login → /api/me 왕복 · OAuth는 state/callback 단위 테스트(외부 호출 mock) · 쿠키 변조 → 401.
 
-## Phase U3 — orgs/projects/sessions/run + 워크스페이스 포트
+## Phase U3 — orgs/projects/sessions/run + 워크스페이스 포트 ✅ (U3a ce38c78 · U3b 9f3488e)
 
 1. `workspace.ts:85-157` → `internal/cp/workspace.go`: provisionBase(clone/init), fork(worktree/cp). `WORKSPACE_ROOT` env 유지, 기본값은 `dataDir()/workspaces`로 변경(임시 디렉토리 탈출).
 2. 라우트 포트(`/api/orgs/*`, `/api/projects/*`): BFF routes/orgs.ts·projects.ts의 동작 등가. 권한 검사(membership role)는 BFF authz 로직 이식.
@@ -71,7 +77,7 @@
 
 검증: httptest E2E — 로그인→org→project(빈 repo init)→session 생성→input(fake engine)→SSE 수신→**프로세스 재구성(동일 data dir) 후 input → resume 경로로 이력 보존** · run 행 전이 확인 · `-race`.
 
-## Phase U4 — 플러그인 마켓플레이스 + config 조립 + usage 포트
+## Phase U4 — 플러그인 마켓플레이스 + config 조립 + usage 포트 ✅ (d9b4158)
 
 1. plugin_* 5개 테이블 라우트 + 아티팩트 저장(`plugin-artifacts.ts` → dataDir()/plugins) + ed25519 검증(`plugin-attest.ts` 등가, Go crypto/ed25519).
 2. `config-assembly.ts` → Go: config_* 테이블 → `server.SessionOptions` 조립 (U3 세션 생성에 연결).
@@ -79,7 +85,7 @@
 
 검증: 마켓플레이스 publish→install→세션 생성 시 플러그인 로드 httptest · 서명 위조 → 거부 테스트(BFF attest 테스트 시나리오 이식).
 
-## Phase U5 — SPA embed + 웹 클라이언트 재타깃
+## Phase U5 — SPA embed + 웹 클라이언트 재타깃 ✅ (0f6a026)
 
 1. `web/apps/web`: API 베이스를 `/bff` → `/api`·`/v1`로 전환, BFF가 하던 camelCase 변환은 웹 쪽 어댑터 한 곳으로 이동 (기존 이벤트 타입 정의 재사용).
 2. Go: `//go:embed` 로 `web/apps/web/dist` 서빙 (+ SPA fallback 라우팅). 빌드 파이프라인: `pnpm build` → `go build` (Makefile 또는 scripts/build.sh).
@@ -87,7 +93,7 @@
 
 검증: `pnpm -C web/apps/web typecheck·test` · 빌드된 바이너리 단독 기동 → 브라우저 로그인·세션 대화 수동 스모크 · playwright e2e 재타깃 실행.
 
-## Phase U6 — BFF 퇴역 + 문서 + 최종 검증
+## Phase U6 — BFF 퇴역 + 문서 + 최종 검증 ✅ (U6a cedf1f7 · U6b 이 커밋)
 
 1. e2e 통과 확인 후 `web/apps/bff` 삭제, workspace 설정·CI에서 제거.
 2. 문서: `docs/architecture.md`(통합 서버: /v1 기계·/api 브라우저·SPA embed, 데이터 디렉토리 레이아웃 `$CARRIER_DATA_DIR/{sessions,carrier.db,workspaces,plugins}`), `docs/persistence.md`(복구 계약: 대화 이력·run 이력·설정은 복구 / 진행 중 턴·백그라운드 잡·승인 대기는 비복구), `.env.example` 최종.

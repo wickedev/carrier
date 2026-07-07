@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { normalizeEvent } from "./runtime-events";
 
-// Port of the BFF normalizer scenarios (web/apps/bff/src/test/sse.test.ts —
+// Port of the retired TS BFF's normalizer scenarios (its sse.test.ts covered
 // the adapter this module replaces), plus the malformed-frame guards the web
 // client needs now that it parses the wire itself.
 describe("normalizeEvent: snake→camel mapping", () => {

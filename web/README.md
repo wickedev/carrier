@@ -1,7 +1,9 @@
 # Carrier Web Client
 
-The user-facing coding surface for [Carrier](../) — a full-stack TypeScript pnpm
-monorepo: a React **IDE** web app plus a **BFF / control-plane**. Plan and design
+The user-facing coding surface for [Carrier](../) — a TypeScript pnpm monorepo
+holding the React **IDE** web app. The control plane lives in the Go server
+(`internal/api`, `/api/*`); the SPA built here is embedded into the single
+`carrier` binary via `internal/webui` (`scripts/build.sh`). Plan and design
 live in [`.kiro/specs/web-client`](../.kiro/specs/web-client/).
 
 - **GitHub SSO**; **Org-or-Personal → Project → Session** (a Project owns a
@@ -9,18 +11,16 @@ live in [`.kiro/specs/web-client`](../.kiro/specs/web-client/).
   runs in its own **isolated git worktree** forked from the base, so concurrent
   sessions never collide).
 - **IDE split-view**: file tree · editor/diff · agent trace + chat, streamed
-  live from the Carrier runtime over SSE relayed by the BFF.
+  live from the Carrier runtime over SSE (`/api/sessions/:id/events`).
 
 ## Layout
 
 ```
 apps/web              React 19 + Vite + React Router v7 + Tailwind v4
                       + shadcn/ui (Base UI) + TanStack Query + CodeMirror 6
-apps/bff              Hono + Drizzle/PGlite + Octokit + iron-session; brokers to
-                      GitHub, the Carrier runtime (HTTP+SSE), and Postgres/PGlite
 packages/contract     zod schemas + inferred types (single source of truth)
-packages/carrier-client  typed Carrier HTTP+SSE client
 packages/ui           shared shadcn-style components (Base UI) + tokens
+e2e                   Playwright tests against the unified server
 ```
 
 ## Develop
@@ -32,11 +32,8 @@ pnpm install
 pnpm -r typecheck
 pnpm -r test
 pnpm --filter @carrier/web build
-
-# run both apps in dev
-pnpm dev                 # turbo: web (5173, proxies /bff → 8787) + bff (8787)
 ```
 
-The browser talks only to the BFF (httpOnly cookie session). The BFF holds all
-GitHub and Carrier credentials. The web app's vite dev server proxies `/bff` and
-`/auth` to the BFF.
+For the full local stack (Go server + vite dev server), run `make dev` from the
+repo root — vite proxies `/api` and `/v1` to the Go server. See
+[`docs/architecture.md`](../docs/architecture.md) for the API surfaces.
