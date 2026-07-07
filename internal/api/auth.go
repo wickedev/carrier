@@ -66,7 +66,7 @@ func (a *API) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 		if acct == nil {
-			a.clearSessionCookie(w)
+			a.clearSessionCookie(w, r)
 			writeError(w, http.StatusUnauthorized, "unauthenticated")
 			return
 		}
@@ -80,7 +80,7 @@ func (a *API) RequireAuth(next http.Handler) http.Handler {
 // (auth/index.ts:31-42).
 func (a *API) handleGithubStart(w http.ResponseWriter, r *http.Request) {
 	state := newID() // BFF used randomUUID (auth/index.ts:33)
-	a.setStateCookie(w, state)
+	a.setStateCookie(w, r, state)
 	http.Redirect(w, r, a.github.AuthorizeURL(state), http.StatusFound)
 }
 
@@ -94,7 +94,7 @@ func (a *API) handleGithubCallback(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(oauthStateCookie); err == nil {
 		expected = c.Value
 	}
-	a.clearStateCookie(w)
+	a.clearStateCookie(w, r)
 
 	if code == "" || state == "" || expected == "" || state != expected {
 		writeError(w, http.StatusForbidden, "invalid_state")
@@ -111,7 +111,7 @@ func (a *API) handleGithubCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "provision failed")
 		return
 	}
-	a.setSessionCookie(w, accountID)
+	a.setSessionCookie(w, r, accountID)
 
 	// BFF: redirect query param, default "/" (auth/index.ts:60-61). Hardened
 	// here to local paths only so the callback cannot be an open redirect.
@@ -157,13 +157,13 @@ func (a *API) handleDevLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid_credentials")
 		return
 	}
-	a.setSessionCookie(w, id)
+	a.setSessionCookie(w, r, id)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 // handleLogout clears the session cookie (auth/index.ts:120-123).
-func (a *API) handleLogout(w http.ResponseWriter, _ *http.Request) {
-	a.clearSessionCookie(w)
+func (a *API) handleLogout(w http.ResponseWriter, r *http.Request) {
+	a.clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

@@ -77,28 +77,37 @@ func (a *API) openSession(value string) (accountID string, ok bool) {
 	return payload[:sep], true
 }
 
+// secureCookie decides the cookie Secure attribute per request: forced on by
+// CARRIER_COOKIE_SECURE, otherwise derived from the transport — direct TLS or
+// an https X-Forwarded-Proto from a fronting proxy. Plain-http dev keeps
+// working; anything served over https gets Secure cookies.
+func (a *API) secureCookie(r *http.Request) bool {
+	return a.cfg.SecureCookies || r.TLS != nil ||
+		strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
 // setSessionCookie issues the session cookie with the BFF's attributes
 // (session.ts:26-32): HttpOnly, SameSite=Lax, Path=/, MaxAge=TTL.
-func (a *API) setSessionCookie(w http.ResponseWriter, accountID string) {
+func (a *API) setSessionCookie(w http.ResponseWriter, r *http.Request, accountID string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookie,
 		Value:    a.sealSession(accountID, time.Now().Add(sessionTTL)),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   a.cfg.SecureCookies,
+		Secure:   a.secureCookie(r),
 		Path:     "/",
 		MaxAge:   int(sessionTTL / time.Second),
 	})
 }
 
 // clearSessionCookie deletes the session cookie (session.ts:55-60).
-func (a *API) clearSessionCookie(w http.ResponseWriter) {
+func (a *API) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookie,
 		Value:    "",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   a.cfg.SecureCookies,
+		Secure:   a.secureCookie(r),
 		Path:     "/",
 		MaxAge:   -1,
 	})
@@ -115,25 +124,25 @@ func (a *API) readSessionAccount(r *http.Request) (string, bool) {
 
 // setStateCookie issues the short-lived OAuth state cookie
 // (auth/index.ts:34-40: HttpOnly, Lax, Path=/, MaxAge 600).
-func (a *API) setStateCookie(w http.ResponseWriter, state string) {
+func (a *API) setStateCookie(w http.ResponseWriter, r *http.Request, state string) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthStateCookie,
 		Value:    state,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   a.cfg.SecureCookies,
+		Secure:   a.secureCookie(r),
 		Path:     "/",
 		MaxAge:   600,
 	})
 }
 
-func (a *API) clearStateCookie(w http.ResponseWriter) {
+func (a *API) clearStateCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     oauthStateCookie,
 		Value:    "",
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   a.cfg.SecureCookies,
+		Secure:   a.secureCookie(r),
 		Path:     "/",
 		MaxAge:   -1,
 	})

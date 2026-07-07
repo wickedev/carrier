@@ -32,8 +32,10 @@ type Config struct {
 	// generates a random one and logs a warning: dev convenience only —
 	// sessions won't survive a restart without a fixed secret.
 	CookieSecret string
-	// SecureCookies marks cookies Secure (https only) — the BFF derived this
-	// from NODE_ENV==production (config.ts:52).
+	// SecureCookies forces the cookie Secure attribute on. Independent of
+	// this, cookies are marked Secure per request whenever the transport is
+	// https (direct TLS or X-Forwarded-Proto) — see (*API).secureCookie. The
+	// BFF derived the equivalent from NODE_ENV==production (config.ts:52).
 	SecureCookies bool
 
 	GithubClientID     string
@@ -54,6 +56,7 @@ type Config struct {
 func ConfigFromEnv() Config {
 	return Config{
 		CookieSecret:       os.Getenv("CARRIER_COOKIE_SECRET"),
+		SecureCookies:      os.Getenv("CARRIER_COOKIE_SECURE") == "true",
 		GithubClientID:     os.Getenv("GITHUB_CLIENT_ID"),
 		GithubClientSecret: os.Getenv("GITHUB_CLIENT_SECRET"),
 		DevUserEmail:       os.Getenv("DEV_USER_EMAIL"),

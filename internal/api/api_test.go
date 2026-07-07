@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -467,5 +468,56 @@ func TestSessionSealExpiry(t *testing.T) {
 	expired := a.sealSession("acct-1", time.Now().Add(-time.Hour))
 	if _, ok := a.openSession(expired); ok {
 		t.Error("expired session verified")
+	}
+}
+
+// Cookies must carry Secure whenever the transport is https — direct TLS,
+// a proxy's X-Forwarded-Proto, or the CARRIER_COOKIE_SECURE override — and
+// must stay non-Secure on plain-http dev so browsers accept them.
+func TestCookieSecureAttribute(t *testing.T) {
+	sessionCookie := func(resp *http.Response) *http.Cookie {
+		for _, c := range resp.Cookies() {
+			if c.Name == SessionCookie {
+				return c
+			}
+		}
+		t.Fatal("no session cookie set")
+		return nil
+	}
+	login := func(a *API, mutate func(*http.Request)) *http.Response {
+		body := strings.NewReader(`{"email":"dev@example.com","password":"pw"}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/dev-login", body)
+		if mutate != nil {
+			mutate(req)
+		}
+		rec := httptest.NewRecorder()
+		a.Handler().ServeHTTP(rec, req)
+		resp := rec.Result()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("dev-login = %d, want 200", resp.StatusCode)
+		}
+		return resp
+	}
+
+	a, _ := newTestAPI(t, devConfig())
+	if c := sessionCookie(login(a, nil)); c.Secure {
+		t.Fatal("plain http login: cookie must not be Secure")
+	}
+	if c := sessionCookie(login(a, func(r *http.Request) {
+		r.Header.Set("X-Forwarded-Proto", "https")
+	})); !c.Secure {
+		t.Fatal("X-Forwarded-Proto=https: cookie must be Secure")
+	}
+	if c := sessionCookie(login(a, func(r *http.Request) {
+		r.TLS = &tls.ConnectionState{}
+	})); !c.Secure {
+		t.Fatal("direct TLS: cookie must be Secure")
+	}
+
+	forced, _ := newTestAPI(t, Config{
+		DevUserEmail: "dev@example.com", DevUserPassword: "pw", SecureCookies: true,
+	})
+	if c := sessionCookie(login(forced, nil)); !c.Secure {
+		t.Fatal("SecureCookies override: cookie must be Secure")
 	}
 }
