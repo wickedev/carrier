@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -114,6 +115,14 @@ type API struct {
 	// the singleflight port of the BFF's ensuringCarrier map
 	// (routes/projects.ts:92).
 	resume singleflight.Group
+
+	// Webhook ingress (plan 03 Phase 2): webhookQueue buffers persisted
+	// delivery ids for the async worker (StartWebhookWorker); the handler
+	// enqueues without blocking the request path. processDelivery is the
+	// Phase 3 SEAM — defaulted to stubProcessDelivery here, overridable in
+	// tests to count invocations. See webhooks.go.
+	webhookQueue    chan string
+	processDelivery func(ctx context.Context, id string)
 }
 
 // New builds the API from an open control-plane DB and configuration. When
@@ -146,11 +155,16 @@ func New(db *cp.DB, cfg Config) *API {
 		configSecret = devConfigSecretKey
 		fmt.Fprintln(os.Stderr, "carrier: CONFIG_SECRET_KEY not set; using the fixed dev default — set it for production deployments")
 	}
-	return &API{
+	a := &API{
 		db: db, cfg: cfg, secret: secret, github: gh, githubApp: app,
-		crypto:    newConfigCrypto(configSecret),
-		artifacts: &artifactStore{root: cfg.PluginArtifactsRoot},
+		crypto:       newConfigCrypto(configSecret),
+		artifacts:    &artifactStore{root: cfg.PluginArtifactsRoot},
+		webhookQueue: make(chan string, 1024),
 	}
+	// Default the webhook delivery seam to the Phase 2 stub (Phase 3 replaces
+	// its body; tests override the field to observe enqueues).
+	a.processDelivery = a.stubProcessDelivery
+	return a
 }
 
 // Handler returns the /api/* mux. Routes mirror the BFF's auth surface
