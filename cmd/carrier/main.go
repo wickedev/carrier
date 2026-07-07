@@ -273,7 +273,10 @@ func serve() error {
 	defer cpdb.Close()
 	apiCfg := api.ConfigFromEnv()
 	// Plugin artifact store (plan 02 Phase U4): PLUGIN_ARTIFACTS_ROOT env (BFF
-	// name kept) or dataDir()/plugins.
+	// name kept, bff config.ts:58-61) or dataDir()/plugins. The layout is
+	// filename == "sha256-<hex>" digest — identical to what the wasm loader's
+	// CASResolver expects, so pointing CARRIER_PLUGIN_CACHE at the same
+	// directory makes published plugins loadable without a copy step.
 	if apiCfg.PluginArtifactsRoot == "" {
 		apiCfg.PluginArtifactsRoot = filepath.Join(dataDir(), "plugins")
 	}
@@ -293,6 +296,10 @@ func serve() error {
 	// sessions and /v1 sessions share one owner. AttachRuntime also registers
 	// the session-end hook that finalizes session/run rows.
 	browser.AttachRuntime(srv, &cp.Workspace{Root: wsRoot}, "default")
+	// Usage recording source (plan 02 Phase U4 step 3): the Store's session
+	// metadata index prices a session at end time (SessionMeta.Cost) without
+	// touching internal/server.
+	browser.SetUsageIndex(rt.store.Index())
 
 	root := http.NewServeMux()
 	root.Handle("/api/", browser.Handler())
