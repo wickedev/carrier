@@ -43,6 +43,11 @@ type Factory func(sessionID, tenant string, opts SessionOptions) (*flight.Flight
 // /v1/sessions body and handed to the [Factory]. It is plain data so the server
 // stays decoupled from how a Flight is built; the Factory interprets it.
 type SessionOptions struct {
+	// Resume, when set, is an existing session ID to resume instead of minting
+	// a new one: a NEW Flight is constructed for the SAME session ID and its
+	// history is reconstructed from the Store (never from serialized Flight
+	// state).
+	Resume        string
 	Cwd           string
 	System        string
 	Context       string // AGENTS.md-like instructions injected as durable memory
@@ -168,6 +173,7 @@ func (s *Server) Shutdown() {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/sessions", s.handleCreate)
+	mux.HandleFunc("GET /v1/sessions", s.handleList)
 	mux.HandleFunc("POST /v1/sessions/{id}/input", s.handleInput)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", s.handleInterrupt)
 	mux.HandleFunc("GET /v1/sessions/{id}/events", s.handleEvents)
@@ -184,6 +190,7 @@ type createResponse struct {
 // createRequest is the (optional) body of POST /v1/sessions: the per-session
 // configuration, snake-cased on the wire. An empty body yields zero options.
 type createRequest struct {
+	Resume        string            `json:"resume,omitempty"`
 	Cwd           string            `json:"cwd"`
 	System        string            `json:"system"`
 	PlanMode      bool              `json:"plan_mode"`
@@ -236,6 +243,7 @@ type createRequest struct {
 // toOptions projects the wire request onto the decoupled SessionOptions.
 func (r *createRequest) toOptions() SessionOptions {
 	opts := SessionOptions{
+		Resume:        r.Resume,
 		Cwd:           r.Cwd,
 		System:        r.System,
 		Context:       r.Context,
@@ -337,7 +345,26 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Resume: reuse the existing session ID instead of minting a new one. The
+	// Store keeps the durable state — a fresh Flight over the same sid rebuilds
+	// its history from Store.Messages and the FileStore continues Seq from disk.
 	sid := newSessionID()
+	if req.Resume != "" {
+		_, known, err := s.store.Index().Get(r.Context(), store.SessionID(req.Resume))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "index lookup failed: "+err.Error())
+			return
+		}
+		if !known {
+			writeError(w, http.StatusNotFound, "unknown session: "+req.Resume)
+			return
+		}
+		if _, live := s.tower.Get(req.Resume); live {
+			writeError(w, http.StatusConflict, "session already live: "+req.Resume)
+			return
+		}
+		sid = req.Resume
+	}
 	f, cleanup := s.factory(sid, tenant, req.toOptions())
 
 	// Wire a human-in-the-loop approver: when an Ask-effect tool fires, surface an
@@ -399,6 +426,41 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	writeJSON(w, http.StatusOK, createResponse{SessionID: sid})
+}
+
+// sessionDTO is one entry of GET /v1/sessions: the Store's index metadata for a
+// session, enough for a control plane to decide what to resume after a restart.
+type sessionDTO struct {
+	SessionID string    `json:"session_id"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+	LastSeq   int       `json:"last_seq"`
+	Cost      float64   `json:"cost"`
+}
+
+// handleList authenticates the caller and returns the Store's session index —
+// every session with durable state, live or not.
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authTenant(r); !ok {
+		writeError(w, http.StatusUnauthorized, "unknown token")
+		return
+	}
+	metas, err := s.store.Index().List(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "list failed: "+err.Error())
+		return
+	}
+	out := make([]sessionDTO, 0, len(metas))
+	for _, m := range metas {
+		out = append(out, sessionDTO{
+			SessionID: string(m.SessionID),
+			Status:    string(m.Status),
+			CreatedAt: m.CreatedAt,
+			LastSeq:   m.LastSeq,
+			Cost:      m.Cost,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleInput authenticates and tenant-checks the caller, then submits input to
