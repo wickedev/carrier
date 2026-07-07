@@ -184,7 +184,9 @@ func (rt *runtime) baseConfig() flight.Config {
 		Engine: rt.engine, Store: rt.store, Tools: reg, Exec: rt.baseExec,
 		MaxConcurrent: 8, MaxDepth: 3,
 	})
-	reg.Register(subagent.NewTaskTool(spawner))
+	// No background-job registry in the one-shot base config; the task tool
+	// degrades to synchronous-only when jobs is nil.
+	reg.Register(subagent.NewTaskTool(spawner, nil))
 	return flight.Config{
 		System:        rt.defaultSystem,
 		Memory:        rt.defaultMemory,

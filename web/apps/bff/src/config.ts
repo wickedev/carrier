@@ -35,9 +35,9 @@ function env(name: string, fallback: string): string {
 
 export function loadConfig(overrides: Partial<Config> = {}): Config {
   const base: Config = {
-    port: Number(env("PORT", "8787")),
+    port: Number(env("PORT", "38787")),
     databaseUrl: process.env.DATABASE_URL || undefined,
-    carrierBaseUrl: env("CARRIER_BASE_URL", "http://localhost:9099"),
+    carrierBaseUrl: env("CARRIER_BASE_URL", "http://localhost:39099"),
     carrierToken: env("CARRIER_TOKEN", "test-carrier-token"),
     githubClientId: env("GITHUB_CLIENT_ID", "test-client-id"),
     githubClientSecret: env("GITHUB_CLIENT_SECRET", "test-client-secret"),

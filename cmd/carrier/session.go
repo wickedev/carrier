@@ -132,12 +132,20 @@ func (rt *runtime) newSession(sessionID string, opts server.SessionOptions) (*fl
 		MaxDepth:      3,
 		Agents:        agents,
 	})
-	reg.Register(subagent.NewTaskTool(spawner))
+	// Background sub-agent jobs (task background:true) are rooted at shellCtx so
+	// they share the background-shell lifetime: they outlive the triggering turn
+	// but are reaped on session end.
+	jobs := subagent.NewJobRegistry(shellCtx, spawner)
+	reg.Register(subagent.NewTaskTool(spawner, jobs))
+	reg.Register(subagent.NewTaskStatus(jobs))
+	reg.Register(subagent.NewTaskOutput(jobs))
+	reg.Register(subagent.NewTaskKill(jobs))
 
 	// MCP (stdio) servers: spawn + initialize + register each server's tools.
 	// Best-effort — a server that fails to start is logged and skipped rather
 	// than failing session creation. Each live client is closed on cleanup.
 	var closers []func()
+	mcpClients := map[string]*mcp.Client{}
 	for _, m := range opts.MCPServers {
 		if m.Command == "" {
 			continue
@@ -157,13 +165,32 @@ func (rt *runtime) newSession(sessionID string, opts server.SessionOptions) (*fl
 			_ = client.Close()
 			continue
 		}
-		if err := mcp.RegisterInto(reg, m.Name, client); err != nil {
-			fmt.Fprintf(os.Stderr, "carrier: mcp %q register: %v\n", m.Name, err)
-			_ = client.Close()
-			continue
-		}
+		// Keep every initialized client: a resources/prompts-only server has no
+		// tools/list, so registering its tools below fails — but it must still
+		// back the aggregate resource/prompt tools, so it is never dropped.
+		mcpClients[m.Name] = client
 		c := client
 		closers = append(closers, func() { _ = c.Close() })
+
+		// Best-effort tool registration. A tools-less server (resources/prompts
+		// only) failing here is expected, not an error — only surface the failure
+		// when the server actually advertised the tools capability.
+		if err := mcp.RegisterInto(reg, m.Name, client); err != nil && client.Supports("tools") {
+			fmt.Fprintf(os.Stderr, "carrier: mcp %q register: %v\n", m.Name, err)
+		}
+	}
+	// Resources/prompts are exposed as cross-server aggregate tools, registered
+	// only when a connected server advertises the capability so the model never
+	// sees a dead tool. They ship Deferred — recovered on demand via tool_search.
+	if mcp.AnySupports(mcpClients, "resources") {
+		for _, t := range mcp.NewResourceTools(mcpClients) {
+			reg.Register(t)
+		}
+	}
+	if mcp.AnySupports(mcpClients, "prompts") {
+		for _, t := range mcp.NewPromptTools(mcpClients) {
+			reg.Register(t)
+		}
 	}
 
 	// Context (AGENTS.md-like) replaces the default durable memory when present.
@@ -232,6 +259,7 @@ func (rt *runtime) newSession(sessionID string, opts server.SessionOptions) (*fl
 		// and kill any still tracked, so nothing outlives the session.
 		cancelShells()
 		shells.CloseAll()
+		jobs.CloseAll()
 		lspMgr.Close()
 		runHooks(context.Background(), exec, opts.Hooks, "SessionEnd")
 		for _, c := range closers {

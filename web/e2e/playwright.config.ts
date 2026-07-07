@@ -10,7 +10,7 @@ import { defineConfig, devices } from "@playwright/test";
  * actual frontend, deterministically, without a BFF / Carrier / DB.
  */
 
-const PORT = 4173;
+const PORT = 34173;
 const baseURL = `http://localhost:${PORT}`;
 
 export default defineConfig({

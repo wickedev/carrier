@@ -139,13 +139,37 @@ func (s *Spawner) Spawn(ctx context.Context, parentID, prompt string, depth int)
 // registered Agent, the child Flight runs with that agent's system prompt and
 // model; an empty or unknown name falls back to the default generic sub-agent.
 func (s *Spawner) SpawnAs(ctx context.Context, parentID, agentName, prompt string, depth int) (summary string, err error) {
+	var b strings.Builder
+	if err := s.spawnInto(ctx, parentID, agentName, prompt, depth, func(delta string) {
+		b.WriteString(delta)
+	}); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(b.String()), nil
+}
+
+// SpawnInto runs a child Flight for prompt and streams its assistant text deltas
+// to emit as they arrive, blocking until the child goes quiet (same lifecycle as
+// SpawnAs). Background jobs use this to feed a child's output into a buffer they
+// can poll incrementally; emit is called from the draining goroutine and must be
+// safe to call repeatedly.
+func (s *Spawner) SpawnInto(ctx context.Context, parentID, agentName, prompt string, depth int, emit func(string)) error {
+	return s.spawnInto(ctx, parentID, agentName, prompt, depth, emit)
+}
+
+// spawnInto is the shared spawn body behind SpawnAs (accumulate→summary) and
+// SpawnInto (stream→emit). It enforces the recursion bound (Req 13.4), acquires
+// the concurrency semaphore (Req 13.3), runs the child on its own goroutine,
+// submits prompt, streams assistant text to emit until the child goes quiet,
+// then cancels the child and waits for it to unwind (Req 13.5).
+func (s *Spawner) spawnInto(ctx context.Context, parentID, agentName, prompt string, depth int, emit func(string)) error {
 	if depth >= s.maxDepth {
-		return "", fmt.Errorf("subagent: recursion depth %d exceeds max %d", depth, s.maxDepth)
+		return fmt.Errorf("subagent: recursion depth %d exceeds max %d", depth, s.maxDepth)
 	}
 
 	// Bounded fan-out: block until a concurrency slot is free (Req 13.3).
 	if err := s.sem.Acquire(ctx, 1); err != nil {
-		return "", fmt.Errorf("subagent: acquire concurrency slot: %w", err)
+		return fmt.Errorf("subagent: acquire concurrency slot: %w", err)
 	}
 	defer s.sem.Release(1)
 
@@ -180,34 +204,32 @@ func (s *Spawner) SpawnAs(ctx context.Context, parentID, agentName, prompt strin
 		Msg:      agent.Message{Role: agent.RoleUser, Text: prompt},
 		Delivery: sq.Queue,
 	}); err != nil {
-		return "", fmt.Errorf("subagent: submit prompt: %w", err)
+		return fmt.Errorf("subagent: submit prompt: %w", err)
 	}
 
-	summary = drainText(childCtx, child.Queues().Events())
+	streamText(childCtx, child.Queues().Events(), emit)
 
 	// Stop the child and wait for its goroutine to unwind before returning.
 	cancel()
 	<-runDone
 
-	return summary, nil
+	return nil
 }
 
-// drainText accumulates assistant text (EvText deltas) from the child's event
-// stream until the stream goes idle for drainIdle, the stream closes, or ctx is
-// cancelled. The accumulated text is the summary handed back to the parent — we
-// return the child's final assistant prose, not the full transcript.
-func drainText(ctx context.Context, events <-chan agent.StreamEvent) string {
-	var b strings.Builder
+// streamText forwards assistant text (EvText deltas) from the child's event
+// stream to emit until the stream goes idle for drainIdle, the stream closes, or
+// ctx is cancelled. It does not buffer or trim — callers shape the result.
+func streamText(ctx context.Context, events <-chan agent.StreamEvent, emit func(string)) {
 	idle := time.NewTimer(drainIdle)
 	defer idle.Stop()
 	for {
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				return strings.TrimSpace(b.String())
+				return
 			}
 			if ev.Kind == agent.EvText {
-				b.WriteString(ev.Text)
+				emit(ev.Text)
 			}
 			if !idle.Stop() {
 				select {
@@ -217,9 +239,9 @@ func drainText(ctx context.Context, events <-chan agent.StreamEvent) string {
 			}
 			idle.Reset(drainIdle)
 		case <-idle.C:
-			return strings.TrimSpace(b.String())
+			return
 		case <-ctx.Done():
-			return strings.TrimSpace(b.String())
+			return
 		}
 	}
 }

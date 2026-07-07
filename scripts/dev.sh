@@ -75,6 +75,9 @@ CARRIER_PLUGIN_CACHE="$PLUGINS_DIR" \
 CARRIER_AUTH="${CARRIER_AUTH:-}" \
 ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}" \
   "$DEV_DIR/bin/carrier" serve &
+# ANTHROPIC_BASE_URL (optional proxy) flows through from the env / sourced .env
+# above; we deliberately do NOT set it inline, so when it's unset the SDK keeps
+# its default endpoint instead of receiving an empty base URL.
 PIDS+=("$!")
 
 # ── BFF (Hono + PGlite) ──────────────────────────────────────────────────────

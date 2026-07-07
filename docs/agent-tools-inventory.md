@@ -128,7 +128,10 @@ file/search/edit tools alongside `bash`.
 | **web_search** | Provider-hosted web search (Anthropic `web_search_20250305` / Codex Responses-API `web_search_preview`). Server-side; not dispatched locally |
 | **ask_user** | Ask the user a question and block for the answer (HITL; re-surfaced on reconnect) |
 | **todo_write / todo_read** | Maintain a per-session task list |
-| **Task** | Spawn a subagent (`internal/subagent`) |
+| **list_mcp_resources / read_mcp_resource** | List and read MCP **resources** across connected servers (`server`, `uri`). Deferred; registered only when a server advertises the `resources` capability |
+| **list_mcp_prompts / get_mcp_prompt** | List and render MCP **prompt** templates across connected servers (`server`, `name`, `arguments`). Deferred; capability-gated on `prompts` |
+| **task** | Spawn a subagent (`internal/subagent`). `background:true` returns a job id and runs detached |
+| **task_status / task_output / task_kill** | Poll / drain / stop a background `task` job (mirrors `bash_output` + `kill_shell`) |
 | **skill** gateway | Invoke an in-memory skill |
 | *(MCP)* | Tools from configured MCP servers (dynamic) |
 | *(plugins)* | Tools/seams from WASM plugins |
@@ -163,7 +166,8 @@ including background-process management — no longer shell-only.
 | File glob | Glob | *(shell)* | glob | **glob** |
 | Content grep | Grep | *(shell)* | grep | **grep** |
 | List dir | *(Glob/Bash)* | *(shell)* | read(dir) | **ls** |
-| Subagents | Task | multi_agents / agent_jobs | task | **Task** |
+| Subagents | Task | multi_agents / agent_jobs | task | **task** |
+| Background subagents | — | agent_jobs | — | **task(background) + task_output/task_status/task_kill** |
 | Todo / plan list | TodoWrite | update_plan | todowrite | **todo_write / todo_read** |
 | Plan mode | ExitPlanMode | — | plan | *(planMode flag + read-only tools)* |
 | Ask user | AskUserQuestion | request_user_input | question | **ask_user** (HITL) |
@@ -173,7 +177,8 @@ including background-process management — no longer shell-only.
 | Notebook | NotebookEdit | — | — | **notebook_edit** |
 | LSP diagnostics | *(via edits)* | — | **lsp** | **lsp** (diagnostics + hover; per-session servers) |
 | Deferred-tool search | *(ToolSearch)* | tool_search | — | **tool_search** (reveals `Exposure.Deferred` tools, e.g. notebook_edit) |
-| MCP resources | *(MCP)* | mcp_resource | *(MCP)* | *(MCP)* |
+| MCP resources | ListMcpResourcesTool / ReadMcpResourceTool | mcp_resource | *(MCP)* | **list_mcp_resources / read_mcp_resource** (capability-gated, Deferred) |
+| MCP prompts | *(MCP prompts→slash)* | — | — | **list_mcp_prompts / get_mcp_prompt** (capability-gated, Deferred) |
 | Context-budget tools | — | get_context_remaining / new_context_window | — | — |
 | Skills | *(skills)* | *(ext skills)* | skill | **skill** |
 
@@ -181,22 +186,52 @@ including background-process management — no longer shell-only.
 
 ## 6. What Carrier is missing (and could adopt)
 
-The first-class file/search/edit suite, HITL `ask_user`, and background-shell
-management are **done**. Remaining gaps vs the reference agents:
+The first-class file/search/edit suite, HITL `ask_user`, background-shell
+management, MCP **resources**/​**prompts**, and background **subagents** are
+**done**. Remaining gaps vs the reference agents:
 
 | Gap | Who has it | Status / blocker |
 |---|---|---|
 | **context-budget tools** (`get_context_remaining` / `new_context_window`) | Codex | Runtime/harness concern — Carrier's Flight already compacts automatically (Summarizer/Checkpoint/ContextBudget); not a model-facing tool. |
+| **plugin discovery/install** (`list_available_plugins` / `request_plugin_install`) | Codex | Niche — Carrier loads WASM plugins from config; no model-facing install flow. Low priority. |
 
 The shell suite is complete (`bash` + `run_in_background` + `bash_output` +
 `write_stdin` + `kill_shell`), `view_image` brings vision input, `lsp` adds
-language intelligence, and `tool_search` activates the deferred-tool pool — so
-the file/shell/web/vision/LSP/discovery surface now matches (and in places
-exceeds) the reference agents.
+language intelligence, `tool_search` activates the deferred-tool pool, the MCP
+resource/prompt tools close the long-standing `*(MCP)*` mis-label, and
+`task(background)` brings async subagents on par with `bash run_in_background` —
+so the file/shell/web/vision/LSP/discovery/MCP/async-agent surface now matches
+(and in places exceeds) the reference agents.
 
 **Recommended next:** essentially nothing at the tool layer — only the
-context-budget tools remain, and those belong to the runtime (the Flight already
-compacts automatically), not a model-facing tool.
+runtime-level context-budget tools and the niche plugin-install flow remain, and
+the former belongs to the runtime (the Flight already compacts automatically),
+not a model-facing tool.
+
+**Note on MCP resources/prompts** (`internal/mcp/client.go`,
+`internal/mcp/aggregate_tools.go`): the client gained `ListResources`/
+`ReadResource`/`ListPrompts`/`GetPrompt` (reusing the existing `call()` JSON-RPC
+idiom) plus `Supports(cap)`, which reads the capabilities captured from the
+`initialize` result. Resources and prompts are exposed not per-server but as four
+cross-server aggregate tools (`list_mcp_resources`, `read_mcp_resource`,
+`list_mcp_prompts`, `get_mcp_prompt`) bound to the session's `server→client` map:
+`list_*` fan out over the servers that advertise the capability; `read`/`get`
+take an explicit `server` argument. They ship `Exposure.Deferred` and session
+wiring registers them only when `AnySupports(clients, "resources"|"prompts")`, so
+the model never sees a dead tool and recovers them on demand via `tool_search`.
+Text contents render inline; image blobs ride as `Result.Images`.
+
+**Note on background subagents** (`internal/subagent/jobs.go`): `task` gained a
+`background` flag. The spawner's drain loop was generalized
+(`drainText`→`streamText(events, emit)`) and a new `SpawnInto` streams a child's
+assistant deltas to a callback instead of returning a summary. A per-session
+`JobRegistry` (mirroring `tool.ShellRegistry`) starts each background child on a
+goroutine that feeds a destructive `jobBuffer`; `task_status` reports
+running/done/error (and pending bytes), `task_output` drains new output like
+`bash_output`, and `task_kill` cancels like `kill_shell`. Jobs are rooted at the
+session-scoped `shellCtx`, so they outlive the triggering turn but are reaped on
+session end; `MaxDepth` and the concurrency semaphore apply exactly as for a
+synchronous `task`.
 
 **Note on tool_search** (`internal/tool/toolsearch.go`): the registry gained a
 per-session "revealed" set — `Visible()` returns Direct tools plus any Deferred

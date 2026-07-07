@@ -180,7 +180,7 @@ func TestTaskToolExec(t *testing.T) {
 		MaxConcurrent: 2,
 		MaxDepth:      3,
 	})
-	tt := NewTaskTool(sp)
+	tt := NewTaskTool(sp, nil)
 
 	if tt.Name() != "task" {
 		t.Fatalf("tool name = %q, want %q", tt.Name(), "task")
@@ -211,7 +211,7 @@ func TestTaskToolEmptyPrompt(t *testing.T) {
 		Store:  newStore(t),
 		Tools:  tool.NewRegistry(),
 	})
-	tt := NewTaskTool(sp)
+	tt := NewTaskTool(sp, nil)
 	res, err := tt.Exec(context.Background(), map[string]any{}, tool.ExecContext{})
 	if err != nil {
 		t.Fatalf("Exec: %v", err)
@@ -232,7 +232,7 @@ func TestTaskToolDepthAccumulates(t *testing.T) {
 		Tools:    tool.NewRegistry(),
 		MaxDepth: 1,
 	})
-	tt := NewTaskTool(sp)
+	tt := NewTaskTool(sp, nil)
 
 	// A context carrying depth 1 should be blocked (1 >= MaxDepth 1).
 	ctx := WithDepth(context.Background(), 1)
