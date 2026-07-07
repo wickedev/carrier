@@ -350,7 +350,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	// its history from Store.Messages and the FileStore continues Seq from disk.
 	sid := newSessionID()
 	if req.Resume != "" {
-		_, known, err := s.store.Index().Get(r.Context(), store.SessionID(req.Resume))
+		meta, known, err := s.store.Index().Get(r.Context(), store.SessionID(req.Resume))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "index lookup failed: "+err.Error())
 			return
@@ -359,11 +359,28 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "unknown session: "+req.Resume)
 			return
 		}
+		// Tenant isolation: the durable owner must match. Sessions without a
+		// recorded owner (pre-ownership state) are resumable only when the
+		// server has a single tenant, where no cross-tenant claim is possible.
+		if meta.Owner != "" && meta.Owner != tenant {
+			writeError(w, http.StatusForbidden, "session belongs to another tenant")
+			return
+		}
+		if meta.Owner == "" && len(s.tokens) > 1 {
+			writeError(w, http.StatusForbidden, "session has no recorded owner")
+			return
+		}
 		if _, live := s.tower.Get(req.Resume); live {
 			writeError(w, http.StatusConflict, "session already live: "+req.Resume)
 			return
 		}
 		sid = req.Resume
+	}
+	// Persist ownership before the Flight exists so a crash can never leave a
+	// claimable, ownerless session behind.
+	if err := s.store.SetOwner(r.Context(), store.SessionID(sid), tenant); err != nil {
+		writeError(w, http.StatusInternalServerError, "record owner failed: "+err.Error())
+		return
 	}
 	f, cleanup := s.factory(sid, tenant, req.toOptions())
 
@@ -438,10 +455,13 @@ type sessionDTO struct {
 	Cost      float64   `json:"cost"`
 }
 
-// handleList authenticates the caller and returns the Store's session index —
-// every session with durable state, live or not.
+// handleList authenticates the caller and returns the caller's slice of the
+// Store's session index — live or not. Sessions owned by other tenants are
+// omitted; ownerless (legacy) entries are visible only on single-tenant
+// servers, mirroring the resume rules.
 func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authTenant(r); !ok {
+	tenant, ok := s.authTenant(r)
+	if !ok {
 		writeError(w, http.StatusUnauthorized, "unknown token")
 		return
 	}
@@ -450,8 +470,12 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "list failed: "+err.Error())
 		return
 	}
+	singleTenant := len(s.tokens) == 1
 	out := make([]sessionDTO, 0, len(metas))
 	for _, m := range metas {
+		if m.Owner != tenant && !(m.Owner == "" && singleTenant) {
+			continue
+		}
 		out = append(out, sessionDTO{
 			SessionID: string(m.SessionID),
 			Status:    string(m.Status),

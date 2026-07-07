@@ -591,3 +591,106 @@ func TestListSessions(t *testing.T) {
 		t.Fatalf("unauth list status = %d, want 401", respBad.StatusCode)
 	}
 }
+
+// Cross-tenant resume must be refused even after a restart wipes the
+// in-memory owners map — ownership is durable in the store index.
+func TestResumeCrossTenant(t *testing.T) {
+	root := t.TempDir()
+	tokens := map[string]string{"tok-a": "tenant-a", "tok-b": "tenant-b"}
+
+	srv1, st := newTestServerAt(t, root, tokens)
+	ts1 := httptest.NewServer(srv1.Handler())
+	sid := createSession(t, ts1, "tok-a")
+	if code := postInput(t, ts1, "tok-a", sid, "hello", false); code != http.StatusAccepted {
+		t.Fatalf("input = %d, want 202", code)
+	}
+	waitForRecords(t, st, sid, 2)
+	ts1.Close()
+	srv1.Shutdown()
+
+	srv2, _ := newTestServerAt(t, root, tokens)
+	ts2 := httptest.NewServer(srv2.Handler())
+	defer ts2.Close()
+
+	if code, _ := postResume(t, ts2, "tok-b", sid); code != http.StatusForbidden {
+		t.Fatalf("cross-tenant resume = %d, want 403", code)
+	}
+	code, got := postResume(t, ts2, "tok-a", sid)
+	if code != http.StatusOK || got != sid {
+		t.Fatalf("owner resume = %d sid=%q, want 200 %q", code, got, sid)
+	}
+}
+
+// Ownerless (legacy) sessions are resumable only on single-tenant servers,
+// where no cross-tenant claim is possible.
+func TestResumeUnownedSession(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	legacy, err := store.NewFileStore(root)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	sid := "legacy-session"
+	if err := legacy.Append(ctx, store.SessionID(sid), store.Record{
+		Kind: store.KindTurn, Role: agent.RoleUser, Text: "old",
+	}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	multi, _ := newTestServerAt(t, root, map[string]string{"tok-a": "tenant-a", "tok-b": "tenant-b"})
+	tsM := httptest.NewServer(multi.Handler())
+	if code, _ := postResume(t, tsM, "tok-a", sid); code != http.StatusForbidden {
+		t.Fatalf("multi-tenant unowned resume = %d, want 403", code)
+	}
+	tsM.Close()
+	multi.Shutdown()
+
+	single, _ := newTestServerAt(t, root, map[string]string{"tok-a": "tenant-a"})
+	tsS := httptest.NewServer(single.Handler())
+	defer tsS.Close()
+	code, got := postResume(t, tsS, "tok-a", sid)
+	if code != http.StatusOK || got != sid {
+		t.Fatalf("single-tenant unowned resume = %d sid=%q, want 200 %q", code, got, sid)
+	}
+}
+
+// GET /v1/sessions returns only the caller's sessions.
+func TestListSessionsTenantIsolation(t *testing.T) {
+	srv, _ := newTestServer(t, map[string]string{"tok-a": "tenant-a", "tok-b": "tenant-b"})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	sidA := createSession(t, ts, "tok-a")
+	sidB := createSession(t, ts, "tok-b")
+
+	fetch := func(token string) map[string]bool {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("list status = %d, want 200", resp.StatusCode)
+		}
+		var dtos []sessionDTO
+		if err := json.NewDecoder(resp.Body).Decode(&dtos); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		got := make(map[string]bool, len(dtos))
+		for _, d := range dtos {
+			got[d.SessionID] = true
+		}
+		return got
+	}
+
+	a := fetch("tok-a")
+	if !a[sidA] || a[sidB] {
+		t.Fatalf("tenant-a list = %v, want only %s", a, sidA)
+	}
+	b := fetch("tok-b")
+	if !b[sidB] || b[sidA] {
+		t.Fatalf("tenant-b list = %v, want only %s", b, sidB)
+	}
+}
