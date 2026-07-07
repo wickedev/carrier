@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"os"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/wickedev/carrier/internal/cp"
 )
 
@@ -70,6 +72,17 @@ type API struct {
 	cfg    Config
 	secret []byte
 	github GithubProvider
+
+	// Runtime wiring (plan 02 Phase U3), set by AttachRuntime: the in-process
+	// session runtime, the workspace manager, and the tenant string used for
+	// every runtime call (see AttachRuntime for why it is main's "default").
+	rt     Runtime
+	ws     *cp.Workspace
+	tenant string
+	// resume coalesces concurrent resume-on-demand opens per session id —
+	// the singleflight port of the BFF's ensuringCarrier map
+	// (routes/projects.ts:92).
+	resume singleflight.Group
 }
 
 // New builds the API from an open control-plane DB and configuration. When
@@ -94,14 +107,40 @@ func New(db *cp.DB, cfg Config) *API {
 
 // Handler returns the /api/* mux. Routes mirror the BFF's auth surface
 // (web/apps/bff/src/auth/index.ts) with the dev-login variation from plan 02
-// Phase U2 (dev-login replaces the BFF's public register/login pair).
+// Phase U2 (dev-login replaces the BFF's public register/login pair), plus
+// the U3 control-plane routes ported from routes/orgs.ts, routes/projects.ts,
+// and routes/sessions.ts. Everything below /api except the auth endpoints is
+// cookie-gated by RequireAuth.
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/auth/github", a.handleGithubStart)
 	mux.HandleFunc("GET /api/auth/github/callback", a.handleGithubCallback)
 	mux.HandleFunc("POST /api/auth/dev-login", a.handleDevLogin)
 	mux.HandleFunc("POST /api/auth/logout", a.handleLogout)
-	mux.Handle("GET /api/me", a.RequireAuth(http.HandlerFunc(a.handleMe)))
+
+	authed := func(pattern string, h http.HandlerFunc) {
+		mux.Handle(pattern, a.RequireAuth(h))
+	}
+	authed("GET /api/me", a.handleMe)
+
+	// Orgs (routes/orgs.ts; member management/usage/settings are U4).
+	authed("GET /api/orgs", a.handleListOrgs)
+	authed("GET /api/orgs/{org}", a.handleGetOrg)
+	authed("GET /api/orgs/{org}/members", a.handleOrgMembers)
+
+	// Projects (routes/projects.ts; archive/bind/permissions are U4+).
+	authed("GET /api/orgs/{org}/projects", a.handleListProjects)
+	authed("POST /api/orgs/{org}/projects", a.handleCreateProject)
+	authed("GET /api/projects/{id}", a.handleGetProject)
+
+	// Sessions (routes/projects.ts sessions + routes/sessions.ts, unified
+	// onto the in-process runtime) and runs (plan 02 U3 step 4).
+	authed("GET /api/projects/{id}/sessions", a.handleListSessions)
+	authed("POST /api/projects/{id}/sessions", a.handleCreateSession)
+	authed("POST /api/sessions/{id}/input", a.handleSessionInput)
+	authed("GET /api/sessions/{id}/events", a.handleSessionEvents)
+	authed("GET /api/projects/{id}/runs", a.handleListRuns)
+	authed("GET /api/runs/{id}", a.handleGetRun)
 	return mux
 }
 

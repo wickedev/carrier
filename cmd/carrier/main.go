@@ -276,6 +276,18 @@ func serve() error {
 		return fmt.Errorf("seed dev user: %w", err)
 	}
 
+	// Workspace root for project bases + per-session working copies (plan 02
+	// Phase U3): WORKSPACE_ROOT env (BFF name kept) or dataDir()/workspaces.
+	wsRoot := os.Getenv("WORKSPACE_ROOT")
+	if wsRoot == "" {
+		wsRoot = filepath.Join(dataDir(), "workspaces")
+	}
+	// Wire the /api control plane onto the in-process runtime. "default" is
+	// the tenant the single CARRIER_TOKEN maps to (server.New above), so /api
+	// sessions and /v1 sessions share one owner. AttachRuntime also registers
+	// the session-end hook that finalizes session/run rows.
+	browser.AttachRuntime(srv, &cp.Workspace{Root: wsRoot}, "default")
+
 	root := http.NewServeMux()
 	root.Handle("/api/", browser.Handler())
 	root.Handle("/", srv.Handler()) // /v1/* and everything else: unchanged

@@ -237,9 +237,11 @@ func gravatarURL(email string) string {
 	return fmt.Sprintf("https://www.gravatar.com/avatar/%x?d=identicon", sum)
 }
 
-// slugify mirrors the BFF's base normalization (auth/index.ts:212-214):
-// lowercase, non-alphanumeric runs → "-", trimmed, fallback "user".
-func slugify(base string) string {
+// slugBase is the shared slug normalization (auth/index.ts:212-214,
+// projects.ts:460-465): lowercase, non-alphanumeric runs → "-", trimmed. It
+// can return "" — callers apply their own fallback ("user" for account
+// logins, "project" for project slugs).
+func slugBase(base string) string {
 	var b strings.Builder
 	dash := false
 	for _, r := range strings.ToLower(base) {
@@ -254,11 +256,16 @@ func slugify(base string) string {
 			dash = true
 		}
 	}
-	s := strings.Trim(b.String(), "-")
-	if s == "" {
-		return "user"
+	return strings.Trim(b.String(), "-")
+}
+
+// slugify mirrors the BFF's login normalization (auth/index.ts:212-214):
+// slugBase with the "user" fallback.
+func slugify(base string) string {
+	if s := slugBase(base); s != "" {
+		return s
 	}
-	return s
+	return "user"
 }
 
 // uniqueSlug finds a free org slug derived from base, appending -2, -3, … on
