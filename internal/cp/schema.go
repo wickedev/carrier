@@ -229,8 +229,65 @@ CREATE TABLE IF NOT EXISTS run (
   started_at TEXT,
   finished_at TEXT,
   cost_usd REAL,
-  outcome_json TEXT
+  outcome_json TEXT,
+  automation_id TEXT
 );
 CREATE INDEX IF NOT EXISTS run_project_created_idx
   ON run (project_id, created_at);
+CREATE TABLE IF NOT EXISTS webhook_source (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  project_id TEXT,
+  provider TEXT NOT NULL,
+  signing_secret_enc TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_delivery_at TEXT
+);
+CREATE INDEX IF NOT EXISTS webhook_source_org_idx
+  ON webhook_source (org_id);
+CREATE TABLE IF NOT EXISTS automation (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  trigger_json TEXT NOT NULL,
+  policy TEXT NOT NULL,
+  playbook_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  rev INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS automation_org_idx
+  ON automation (org_id);
+CREATE TABLE IF NOT EXISTS delivery (
+  id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  signature_ok INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  external_id TEXT,
+  payload_json TEXT NOT NULL,
+  outcome TEXT,
+  automation_id TEXT
+);
+CREATE INDEX IF NOT EXISTS delivery_source_received_idx
+  ON delivery (source_id, received_at);
+CREATE INDEX IF NOT EXISTS delivery_external_id_idx
+  ON delivery (external_id);
+CREATE TABLE IF NOT EXISTS api_key (
+  id TEXT PRIMARY KEY,
+  org_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  key_hash TEXT NOT NULL,
+  scopes_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS api_key_org_idx
+  ON api_key (org_id);
+CREATE UNIQUE INDEX IF NOT EXISTS api_key_hash_idx
+  ON api_key (key_hash);
 `

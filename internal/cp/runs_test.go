@@ -51,8 +51,29 @@ func TestRunCRUD(t *testing.T) {
 			t.Fatalf("GetRun(nope) = (%v, %v), want (false, nil)", ok, err)
 		}
 
+		// webhook + cron trigger sources are accepted; automation_id round-trips.
+		if err := db.CreateRun(ctx, Run{
+			ID: "run-wh", ProjectID: "proj-1", TriggerSource: TriggerWebhook,
+			AutomationID: strPtr("auto-1"),
+		}); err != nil {
+			t.Fatalf("CreateRun webhook: %v", err)
+		}
+		rwh, ok, err := db.GetRun(ctx, "run-wh")
+		if err != nil || !ok {
+			t.Fatalf("GetRun run-wh = (%v, %v)", ok, err)
+		}
+		if rwh.TriggerSource != TriggerWebhook || rwh.AutomationID == nil || *rwh.AutomationID != "auto-1" {
+			t.Fatalf("webhook run automation_id lost: %+v", rwh)
+		}
+		if err := db.CreateRun(ctx, Run{ID: "run-cron", ProjectID: "proj-1", TriggerSource: TriggerCron}); err != nil {
+			t.Fatalf("CreateRun cron: %v", err)
+		}
+		if rc, ok, _ := db.GetRun(ctx, "run-cron"); !ok || rc.AutomationID != nil {
+			t.Fatalf("cron run: ok=%v automation_id=%v, want ok=true nil", ok, rc.AutomationID)
+		}
+
 		// Validation: bad trigger source / status, duplicate id.
-		if err := db.CreateRun(ctx, Run{ID: "run-x", ProjectID: "p", TriggerSource: "cron"}); err == nil {
+		if err := db.CreateRun(ctx, Run{ID: "run-x", ProjectID: "p", TriggerSource: "bogus-source"}); err == nil {
 			t.Fatal("CreateRun with invalid trigger_source succeeded")
 		}
 		if err := db.CreateRun(ctx, Run{ID: "run-x", ProjectID: "p", TriggerSource: TriggerAPI, Status: "bogus"}); err == nil {

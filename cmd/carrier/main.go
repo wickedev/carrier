@@ -302,8 +302,29 @@ func serve() error {
 	// touching internal/server.
 	browser.SetUsageIndex(rt.store.Index())
 
+	// Webhook ingress (plan 03 Phase 2): start the async delivery worker on the
+	// server's base signal context (ctx), so it drains the queue and re-enqueues
+	// any unprocessed deliveries on boot, and stops on shutdown.
+	browser.StartWebhookWorker(ctx)
+	// Cron triggers (plan 03 Phase 4): the scheduler goroutine fires enabled
+	// cron automations on their schedule. Same base context, so it stops on
+	// shutdown alongside the webhook worker.
+	browser.StartCronScheduler(ctx)
+
 	root := http.NewServeMux()
 	root.Handle("/api/", browser.Handler())
+	// Inbound webhooks live in internal/api (they need cp + configCrypto) but on
+	// the /v1 surface. Register the more specific /v1/webhooks/ subtree BEFORE
+	// the /v1/ machine API: these routes are signature-authed and must NOT be
+	// wrapped in bearer/cookie auth. Go 1.22+ ServeMux picks the more specific
+	// pattern regardless of registration order, but ordering here documents intent.
+	root.Handle("/v1/webhooks/", browser.WebhookHandler())
+	// Programmatic run API (plan 03 Phase 4): api-key bearer auth, a THIRD auth
+	// model distinct from the server's /v1 bearer and /api cookies. Registered
+	// (both the exact path and its subtree) BEFORE the /v1/ machine API so its
+	// requests never reach the server's bearer middleware.
+	root.Handle("/v1/runs", browser.ProgramHandler())
+	root.Handle("/v1/runs/", browser.ProgramHandler())
 	root.Handle("/v1/", srv.Handler()) // machine API: unchanged
 	// Everything else is the embedded SPA with client-side-route fallback
 	// (plan 02 Phase U5) — the single-binary "/" surface.

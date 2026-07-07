@@ -102,7 +102,63 @@ func open(driver, dsn string, dialect Dialect, maxConns int) (*DB, error) {
 		sdb.Close()
 		return nil, err
 	}
+	if err := db.migrate(); err != nil {
+		sdb.Close()
+		return nil, err
+	}
 	return db, nil
+}
+
+// addColumn is one additive column migration: a column a CREATE TABLE IF NOT
+// EXISTS cannot add to a table that already existed from an earlier release.
+type addColumn struct {
+	table, column, typ string
+}
+
+// additiveColumns are applied idempotently after bootstrap so databases created
+// by an earlier release gain columns added later. Append-only; each entry must
+// be a nullable column (existing rows get NULL).
+var additiveColumns = []addColumn{
+	// run.automation_id — added in plan 03 phase 1; the run table itself
+	// predates it (plan 02), so existing deployments need the ALTER.
+	{"run", "automation_id", "TEXT"},
+}
+
+// migrate applies additive column migrations. It introspects the live schema
+// per dialect (SQLite has no ALTER TABLE ADD COLUMN IF NOT EXISTS) and only
+// ALTERs when the column is absent, so it is safe on both fresh and existing
+// databases.
+func (d *DB) migrate() error {
+	for _, m := range additiveColumns {
+		has, err := d.hasColumn(m.table, m.column)
+		if err != nil {
+			return fmt.Errorf("cp: migrate %s.%s: %w", m.table, m.column, err)
+		}
+		if has {
+			continue
+		}
+		if _, err := d.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", m.table, m.column, m.typ)); err != nil {
+			return fmt.Errorf("cp: migrate %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	return nil
+}
+
+// hasColumn reports whether table.column exists, using each dialect's schema
+// introspection (SQLite pragma_table_info vs Postgres information_schema).
+func (d *DB) hasColumn(table, column string) (bool, error) {
+	var q string
+	switch d.dialect {
+	case DialectPostgres:
+		q = `SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?`
+	default:
+		q = `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`
+	}
+	var n int
+	if err := d.QueryRow(d.Rebind(q), table, column).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // bootstrap applies the idempotent schema. Statements are executed one at a

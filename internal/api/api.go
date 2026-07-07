@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -114,6 +115,14 @@ type API struct {
 	// the singleflight port of the BFF's ensuringCarrier map
 	// (routes/projects.ts:92).
 	resume singleflight.Group
+
+	// Webhook ingress (plan 03 Phase 2): webhookQueue buffers persisted
+	// delivery ids for the async worker (StartWebhookWorker); the handler
+	// enqueues without blocking the request path. processDelivery is the
+	// Phase 3 SEAM — defaulted to stubProcessDelivery here, overridable in
+	// tests to count invocations. See webhooks.go.
+	webhookQueue    chan string
+	processDelivery func(ctx context.Context, id string)
 }
 
 // New builds the API from an open control-plane DB and configuration. When
@@ -146,11 +155,17 @@ func New(db *cp.DB, cfg Config) *API {
 		configSecret = devConfigSecretKey
 		fmt.Fprintln(os.Stderr, "carrier: CONFIG_SECRET_KEY not set; using the fixed dev default — set it for production deployments")
 	}
-	return &API{
+	a := &API{
 		db: db, cfg: cfg, secret: secret, github: gh, githubApp: app,
-		crypto:    newConfigCrypto(configSecret),
-		artifacts: &artifactStore{root: cfg.PluginArtifactsRoot},
+		crypto:       newConfigCrypto(configSecret),
+		artifacts:    &artifactStore{root: cfg.PluginArtifactsRoot},
+		webhookQueue: make(chan string, 1024),
 	}
+	// Wire the webhook delivery seam to the Phase 3 router (routeDelivery in
+	// automations.go): verified delivery → source scope → automation match →
+	// dedup → headless run. Tests override the field to observe enqueues.
+	a.processDelivery = a.routeDelivery
+	return a
 }
 
 // Handler returns the /api/* mux. Routes mirror the BFF's auth surface
@@ -245,6 +260,11 @@ func (a *API) Handler() http.Handler {
 	authed("GET /api/orgs/{org}/usage", a.handleOrgUsage)
 	authed("GET /api/projects/{id}/usage", a.handleProjectUsage)
 	authed("GET /api/sessions/{id}/usage", a.handleSessionUsage)
+
+	// Trigger-layer admin surface (plan 03 Phase 4): automations, webhook
+	// sources, deliveries log, dry-run, and api keys. Same cookie-auth +
+	// manager-gate style as config.go (see admin.go).
+	a.registerAdminRoutes(authed)
 	return mux
 }
 

@@ -27,13 +27,52 @@ One `http.Server`, three surfaces, routed by path prefix (`cmd/carrier/main.go`)
   so client-side routes deep-link. A committed placeholder `index.html` keeps a
   plain `go build ./...` working without a web build.
 
+## Trigger layer
+
+On top of those surfaces sits the trigger layer (`plans/03-webhook-ingress.md`):
+external events become headless agent runs without a human in the loop.
+
+```
+inbound webhook  →  delivery (durable)  →  router  →  headless run
+                                              ↑
+                          cron tick ──────────┤   (same run-creation path,
+                     POST /v1/runs  ──────────┘    different trigger_source)
+```
+
+- **Webhook ingress** mounts at `/v1/webhooks/{provider}/{sourceId}`
+  (`internal/api/webhooks.go`), ahead of the `/v1/` machine API. The handler
+  reads the raw body, verifies the provider signature (GitHub / Sentry /
+  generic, stdlib HMAC only) **before parsing anything**, persists a `delivery`
+  row, and returns a 2xx inside the provider's deadline. An async worker then
+  dedups, evaluates filters, and — on a match — creates a run. Deliveries are
+  durable: on boot the worker re-enqueues anything left unclassified, so carrier
+  owns re-processing rather than relying on provider redelivery.
+- **Cron** (`internal/api/cron.go` + a self-written 5-field parser in
+  `cronspec.go`, zero third-party dependency) fires enabled cron automations on
+  their schedule straight into the same run-creation path.
+- The run-creation path itself (`launchRun`) is shared by webhook, cron, and
+  `/v1/runs`; it reuses `assembleSessionOptions` + `rt.Open` — the same pieces
+  `handleCreateSession` uses — and never reimplements `Server.Open`.
+
+This adds a **third auth model** to the two above:
+
+| Surface | Auth |
+|---|---|
+| `/v1/*` machine API | `Authorization: Bearer $CARRIER_TOKEN` |
+| `/api/*` browser control plane (incl. automation/source/key admin) | signed httpOnly cookie |
+| `/v1/webhooks/*` inbound | the request **signature** (per-source HMAC secret) — no bearer/cookie |
+| `/v1/runs` programmatic runs | `Authorization: Bearer <api key>` (SHA-256-hashed, scoped `runs:write` / `runs:read`) |
+
+See `docs/webhooks.md` for provider signatures, filter/dedup/policy syntax, the
+cron grammar, and the no-retry contract.
+
 ## Component map
 
 | Package | Role |
 |---|---|
 | `cmd/carrier` | entrypoint: wires everything below, owns env resolution and the root mux |
 | `internal/server` | runtime HTTP surface (`/v1`): session lifecycle, input, interrupt, approvals, SSE hub with per-session fan-out and history replay |
-| `internal/api` | browser control plane (`/api`): cookie auth, authz (membership roles), orgs/projects/sessions/runs routes, config assembly, plugin marketplace + ed25519 attestation, usage |
+| `internal/api` | browser control plane (`/api`): cookie auth, authz (membership roles), orgs/projects/sessions/runs routes, config assembly, plugin marketplace + ed25519 attestation, usage; also the trigger layer — `/v1/webhooks/*` ingress, the async delivery router, the cron scheduler, and the `/v1/runs` api-key surface |
 | `internal/cp` | control-plane store: `database/sql` over embedded SQLite (modernc) or Postgres (pgx), idempotent boot-time DDL, plus `Workspace` (project base provisioning + per-session working-copy forks) |
 | `internal/store` | runtime session log: append-only JSONL per session + a `SessionMeta` index; the durable half of every Flight |
 | `internal/webui` | the embedded SPA and its fallback router |
@@ -87,4 +126,5 @@ SPA is served by vite, not the embedded copy. `make build` (`scripts/build.sh`)
 produces the release binary `bin/carrier` with the SPA embedded.
 
 See `docs/persistence.md` for the restart/recovery contract and the full
-environment variable list.
+environment variable list, and `docs/webhooks.md` for the trigger layer
+(webhook providers, filters, dedup, policies, cron, and the `/v1/runs` API).
