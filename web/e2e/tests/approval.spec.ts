@@ -29,7 +29,7 @@ test.describe("HITL approval", () => {
     // Approving resolves the request: POST /approvals/:reqId is sent and the
     // card is removed from the pending list.
     const approvalReq = page.waitForRequest(
-      (req) => /\/bff\/sessions\/sess_1\/approvals\/req_1$/.test(req.url()) && req.method() === "POST",
+      (req) => /\/api\/sessions\/sess_1\/approvals\/req_1$/.test(req.url()) && req.method() === "POST",
     );
     await approve.click();
     await approvalReq;

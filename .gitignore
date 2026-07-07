@@ -25,6 +25,11 @@ go.work.sum
 .DS_Store
 *.swp
 
+# Embedded SPA bundle (built by scripts/build.sh; only the placeholder
+# index.html is tracked so `go build ./...` works without a web build)
+internal/webui/dist/*
+!internal/webui/dist/index.html
+
 # Node / web monorepo
 node_modules/
 web/**/dist/

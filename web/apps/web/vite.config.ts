@@ -5,9 +5,10 @@ import { fileURLToPath } from "node:url";
 
 const pkg = (p: string) => fileURLToPath(new URL(p, import.meta.url));
 
-// The BFF origin the dev server proxies `/bff` and `/auth` to. Overridable via
-// env so `make dev` can point at a conflict-avoiding BFF port.
-const bffTarget = process.env.BFF_PROXY_TARGET || "http://localhost:38787";
+// The unified Go carrier server the dev server proxies `/api` and `/v1` to
+// (its CARRIER_ADDR default is :8080). Overridable via env so scripts/dev.sh
+// can point at a conflict-avoiding port.
+const carrierTarget = process.env.CARRIER_PROXY_TARGET || "http://localhost:8080";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
@@ -24,15 +25,12 @@ export default defineConfig({
     // Overridable via env so `make dev` can pick conflict-avoiding ports.
     port: Number(process.env.WEB_PORT) || 35173,
     proxy: {
-      // BFF is the only origin the app talks to. The client prefixes API calls
-      // with `/bff`; the BFF mounts those routes at the root, so strip the prefix.
-      "/bff": {
-        target: bffTarget,
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/bff/, ""),
-      },
-      // Auth routes live at `/auth` on the BFF too — forwarded as-is.
-      "/auth": { target: bffTarget, changeOrigin: true },
+      // The unified carrier server is the only origin the app talks to:
+      // `/api/*` is the browser control plane (cookie auth, incl. the session
+      // SSE stream) and `/v1/*` the machine API — both mounted at the same
+      // paths there, so no rewrite.
+      "/api": { target: carrierTarget, changeOrigin: true },
+      "/v1": { target: carrierTarget, changeOrigin: true },
     },
   },
   test: {

@@ -36,6 +36,7 @@ import (
 	"github.com/wickedev/carrier/internal/subagent"
 	"github.com/wickedev/carrier/internal/tool"
 	"github.com/wickedev/carrier/internal/tower"
+	"github.com/wickedev/carrier/internal/webui"
 )
 
 const systemPrompt = "You are a coding agent running inside Carrier."
@@ -303,7 +304,10 @@ func serve() error {
 
 	root := http.NewServeMux()
 	root.Handle("/api/", browser.Handler())
-	root.Handle("/", srv.Handler()) // /v1/* and everything else: unchanged
+	root.Handle("/v1/", srv.Handler()) // machine API: unchanged
+	// Everything else is the embedded SPA with client-side-route fallback
+	// (plan 02 Phase U5) — the single-binary "/" surface.
+	root.Handle("/", webui.Handler())
 
 	httpSrv := &http.Server{Addr: addr, Handler: root}
 

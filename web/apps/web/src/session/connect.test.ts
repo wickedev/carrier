@@ -32,7 +32,7 @@ describe("connectSessionStream transport", () => {
   it("feeds parsed messages into the store and marks the connection open", () => {
     FakeEventSource.instances = [];
     const store = createSessionStreamStore();
-    const dispose = connectSessionStream("/bff/sessions/s1/events", {
+    const dispose = connectSessionStream("/api/sessions/s1/events", {
       store,
       factory: () => new FakeEventSource(),
     });
@@ -50,7 +50,7 @@ describe("connectSessionStream transport", () => {
     FakeEventSource.instances = [];
     const timers: Array<() => void> = [];
     const store = createSessionStreamStore();
-    const dispose = connectSessionStream("/bff/sessions/s1/events", {
+    const dispose = connectSessionStream("/api/sessions/s1/events", {
       store,
       factory: () => new FakeEventSource(),
       backoff: [10],

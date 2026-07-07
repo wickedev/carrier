@@ -11,11 +11,15 @@ import type {
 } from "@carrier/contract";
 
 /**
- * Canned BFF/auth fixtures + route-mocking helpers.
+ * Canned control-plane (`/api/*`) fixtures + route-mocking helpers for the
+ * unified Go server the SPA now talks to.
  *
- * The shapes here mirror `@carrier/contract` exactly (the web app validates
- * every response against the shared zod schemas, so a wrong shape would fail
- * loudly at runtime). `installMocks(page, opts)` registers `page.route(...)`
+ * The JSON shapes here mirror `@carrier/contract` exactly (the web app
+ * validates every response against the shared zod schemas, so a wrong shape
+ * would fail loudly at runtime). The SSE stream is the exception: since plan
+ * 02 U5 the wire carries the runtime's snake_case event DTO, which the app
+ * adapts client-side — `sseBody` serializes the contract-shaped fixtures back
+ * into that wire format. `installMocks(page, opts)` registers `page.route(...)`
  * handlers for the whole flow; toggles let individual specs vary behaviour
  * (e.g. an unauthenticated `/me`, or which SSE frames the stream emits).
  */
@@ -138,13 +142,69 @@ export const APPROVAL_EVENT: SessionEvent = {
 };
 
 /**
- * Serialize SessionEvents into a `text/event-stream` body. Each frame is one
- * `data: {...}` line (the app's EventSource `onmessage` does `JSON.parse`).
- * A trailing retry/keepalive comment keeps the stream well-formed.
+ * Map a contract SessionEvent back to the runtime's snake_case wire DTO
+ * (internal/server eventDTO) — the exact inverse of the app's adapter
+ * (web/apps/web/src/session/runtime-events.ts), so these mocks exercise the
+ * real client-side normalization path.
+ */
+export function toWire(e: SessionEvent): Record<string, unknown> {
+  switch (e.kind) {
+    case "text":
+    case "reasoning":
+      return { seq: e.seq, kind: e.kind, text: e.text };
+    case "tool_call":
+      return {
+        seq: e.seq,
+        kind: "tool_call",
+        tool_call_id: e.id,
+        name: e.name,
+        text: JSON.stringify(e.input),
+      };
+    case "tool_result":
+      return {
+        seq: e.seq,
+        kind: "tool_result",
+        tool_call_id: e.id,
+        content: e.content,
+        is_error: e.isError,
+      };
+    case "file_changed":
+      return { seq: e.seq, kind: "file_changed", path: e.path, status: e.status };
+    case "approval_request":
+      return {
+        seq: e.seq,
+        kind: "approval_request",
+        req_id: e.reqId,
+        tool: e.tool,
+        resource: e.resource,
+        reason: e.reason,
+      };
+    case "question":
+      return {
+        seq: e.seq,
+        kind: "question",
+        req_id: e.reqId,
+        prompt: e.prompt,
+        choices: e.choices,
+      };
+    case "status":
+      return { seq: e.seq, kind: "status", state: e.state };
+    case "title":
+      return { seq: e.seq, kind: "title_suggested", title: e.title };
+    case "error":
+      return { seq: e.seq, kind: "error", message: e.message };
+  }
+}
+
+/**
+ * Serialize SessionEvents into a `text/event-stream` body in the runtime's
+ * wire format. Each frame is one `data: {...}` line (the app's EventSource
+ * `onmessage` does `JSON.parse`, then normalizes snake→camel). A trailing
+ * keepalive comment keeps the stream well-formed.
  */
 export function sseBody(events: SessionEvent[]): string {
   const frames = events
-    .map((e) => `data: ${JSON.stringify(e)}\n\n`)
+    .map((e) => `data: ${JSON.stringify(toWire(e))}\n\n`)
     .join("");
   return frames + ": keepalive\n\n";
 }
@@ -159,15 +219,15 @@ const json = (route: Route, body: unknown, status = 200) =>
   });
 
 export interface MockOptions {
-  /** When false, `/bff/me` responds 401 (drives the auth-guard redirect). */
+  /** When false, `/api/me` responds 401 (drives the auth-guard redirect). */
   authenticated?: boolean;
-  /** Events delivered by the SSE stream for `/bff/sessions/:id/events`. */
+  /** Events delivered by the SSE stream for `/api/sessions/:id/events`. */
   streamEvents?: SessionEvent[];
 }
 
 /**
- * Register all BFF + auth route handlers for a page. Specs call this once at
- * the top; nothing escapes to a real network. Order matters — more specific
+ * Register all `/api` route handlers for a page. Specs call this once at the
+ * top; nothing escapes to a real network. Order matters — more specific
  * patterns are registered before the catch-all so Playwright (last-registered
  * wins) still routes correctly, so we register the catch-all *first*.
  */
@@ -175,43 +235,43 @@ export async function installMocks(page: Page, opts: MockOptions = {}): Promise<
   const authenticated = opts.authenticated ?? true;
   const streamEvents = opts.streamEvents ?? STREAM_EVENTS;
 
-  // Catch-all for any unforeseen BFF call → 404 JSON (registered first so the
-  // specific handlers below, registered later, take precedence).
-  await page.route("**/bff/**", (route) => json(route, { message: "not mocked" }, 404));
+  // Catch-all for any unforeseen /api call → 404 JSON (registered first so
+  // the specific handlers below, registered later, take precedence).
+  await page.route("**/api/**", (route) => json(route, { message: "not mocked" }, 404));
 
   // ── auth ──
-  await page.route("**/auth/github", (route) =>
+  await page.route("**/api/auth/github", (route) =>
     route.fulfill({ status: 200, contentType: "text/html", body: "<html>oauth stub</html>" }),
   );
-  await page.route("**/auth/logout", (route) => route.fulfill({ status: 204, body: "" }));
+  await page.route("**/api/auth/logout", (route) => route.fulfill({ status: 204, body: "" }));
 
   // ── identity ──
-  await page.route("**/bff/me", (route) => {
+  await page.route("**/api/me", (route) => {
     if (!authenticated) return json(route, { message: "Unauthorized" }, 401);
     return json(route, ME);
   });
 
-  await page.route("**/bff/orgs", (route) => json(route, [ORG]));
+  await page.route("**/api/orgs", (route) => json(route, [ORG]));
 
   // ── projects ──
-  await page.route("**/bff/orgs/*/projects", (route) => json(route, PROJECTS));
-  await page.route("**/bff/projects/proj_1", (route) => json(route, PROJECT));
+  await page.route("**/api/orgs/*/projects", (route) => json(route, PROJECTS));
+  await page.route("**/api/projects/proj_1", (route) => json(route, PROJECT));
 
   // ── sessions ──
-  await page.route("**/bff/projects/proj_1/sessions", (route) => json(route, SESSIONS));
-  await page.route("**/bff/sessions/sess_1", (route) => json(route, SESSION));
+  await page.route("**/api/projects/proj_1/sessions", (route) => json(route, SESSIONS));
+  await page.route("**/api/sessions/sess_1", (route) => json(route, SESSION));
 
   // ── files / tree / diff (query strings on path are matched by glob) ──
-  await page.route("**/bff/sessions/sess_1/tree**", (route) => {
+  await page.route("**/api/sessions/sess_1/tree**", (route) => {
     const url = new URL(route.request().url());
     const path = url.searchParams.get("path") ?? "";
     return json(route, path === "src" ? TREE_SRC : TREE);
   });
-  await page.route("**/bff/sessions/sess_1/file**", (route) => json(route, FILE));
-  await page.route("**/bff/sessions/sess_1/diff**", (route) => json(route, DIFF));
+  await page.route("**/api/sessions/sess_1/file**", (route) => json(route, FILE));
+  await page.route("**/api/sessions/sess_1/diff**", (route) => json(route, DIFF));
 
   // ── SSE stream (EventSource GET) ──
-  await page.route("**/bff/sessions/sess_1/events", (route) =>
+  await page.route("**/api/sessions/sess_1/events", (route) =>
     route.fulfill({
       status: 200,
       headers: {
@@ -224,7 +284,7 @@ export async function installMocks(page: Page, opts: MockOptions = {}): Promise<
   );
 
   // ── session control (POST endpoints) ──
-  await page.route("**/bff/sessions/sess_1/input", (route) => route.fulfill({ status: 204, body: "" }));
-  await page.route("**/bff/sessions/sess_1/interrupt", (route) => route.fulfill({ status: 204, body: "" }));
-  await page.route("**/bff/sessions/sess_1/approvals/**", (route) => route.fulfill({ status: 204, body: "" }));
+  await page.route("**/api/sessions/sess_1/input", (route) => route.fulfill({ status: 204, body: "" }));
+  await page.route("**/api/sessions/sess_1/interrupt", (route) => route.fulfill({ status: 204, body: "" }));
+  await page.route("**/api/sessions/sess_1/approvals/**", (route) => route.fulfill({ status: 204, body: "" }));
 }

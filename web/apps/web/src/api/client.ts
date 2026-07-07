@@ -55,10 +55,11 @@ interface Parser<T> {
 }
 
 /**
- * Typed fetch client for the BFF. Same-origin: the Vite dev proxy forwards
- * `/bff` and `/auth` to the BFF, and cookie auth rides along automatically.
- * Every response is validated against the shared contract zod schemas so the
- * frontend never trusts an unvalidated shape.
+ * Typed fetch client for the Go control plane (`/api/*`). Same-origin: in dev
+ * the Vite proxy forwards `/api` to the unified carrier server, in production
+ * the SPA is embedded in that same binary — cookie auth rides along
+ * automatically either way. Every response is validated against the shared
+ * contract zod schemas so the frontend never trusts an unvalidated shape.
  */
 
 export class ApiError extends Error {
@@ -93,7 +94,7 @@ async function request<T>(
   schema: Parser<T>,
   opts: RequestOptions = {},
 ): Promise<T> {
-  const res = await fetch(`/bff${path}`, {
+  const res = await fetch(`/api${path}`, {
     method: opts.method ?? "GET",
     credentials: "same-origin",
     headers: opts.body
@@ -128,8 +129,8 @@ async function request<T>(
   return schema.parse(data);
 }
 
-/** POST JSON to an `/auth` endpoint (outside the `/bff` prefix). Throws ApiError
- *  with the server's error message on a non-2xx response. */
+/** POST JSON to an `/api/auth` endpoint (outside the cookie-gated surface).
+ *  Throws ApiError with the server's error code on a non-2xx response. */
 async function authPost(path: string, body: unknown): Promise<void> {
   const res = await fetch(path, {
     method: "POST",
@@ -164,9 +165,23 @@ function arrayOf<T>(element: Parser<T>): Parser<T[]> {
 /** Parser that ignores the body (for 2xx with no meaningful payload). */
 const VoidSchema: Parser<void> = { parse: () => undefined };
 
+/** The unified server's session DTO (internal/api/sessions.go sessionDTO)
+ *  omits `workingCopy` — the git working-copy state endpoint is not ported
+ *  yet. The contract requires the key (nullable), so default it to null in
+ *  this one place instead of loosening the shared schema. */
+const SessionParser: Parser<Session> = {
+  parse(input: unknown): Session {
+    const candidate =
+      input && typeof input === "object" && !Array.isArray(input)
+        ? { workingCopy: null, ...(input as Record<string, unknown>) }
+        : input;
+    return SessionSchema.parse(candidate);
+  },
+};
+
 const OrgListSchema = arrayOf(OrgSchema);
 const ProjectListSchema = arrayOf(ProjectSchema);
-const SessionListSchema = arrayOf(SessionSchema);
+const SessionListSchema = arrayOf(SessionParser);
 const TreeSchema = arrayOf(TreeEntrySchema);
 const PermissionListSchema = arrayOf(PermissionRuleSchema);
 
@@ -295,7 +310,7 @@ function configBase(scope: ConfigScope, ownerKey: string): string {
 
 // ── Plugin marketplace (Req 4/5) ──────────────────────────────────────────────
 //
-// The registry is reachable ONLY through the BFF (browser↔BFF); the browser never
+// The registry is reachable ONLY through the control plane; the browser never
 // talks to the registry or fetches unverified artifacts directly. Listings,
 // versions and version-detail are public (read) endpoints; installs live at org
 // or project scope and reuse the manager-gating that config mutations use.
@@ -305,7 +320,7 @@ const PluginVersionListSchema = arrayOf(PluginVersionSchema);
 const PluginInstallListSchema = arrayOf(PluginInstallSchema);
 
 /** Response of `GET /marketplace/plugins/:name/:version` — the resolved, signed
- *  manifest plus the detached attestation the BFF verified on the operator's
+ *  manifest plus the detached attestation the server verified on the operator's
  *  behalf (digest + signature + the wasm artifact digest, when present). */
 export interface PluginVersionDetail {
   manifest: PluginManifest;
@@ -339,24 +354,19 @@ export const api = {
   },
 
   logout(): Promise<void> {
-    // logout lives under /auth, not /bff — call directly.
-    return fetch("/auth/logout", {
+    // auth endpoints sit outside the cookie-gated surface — call directly.
+    return fetch("/api/auth/logout", {
       method: "POST",
       credentials: "same-origin",
     }).then(() => undefined);
   },
 
-  // Email/password auth (lives under /auth, not /bff). Throws ApiError on failure
-  // so the form can surface the message.
+  // Email/password auth: the unified server exposes dev-login (seeded via
+  // DEV_USER_EMAIL/PASSWORD) — the BFF's public register/login pair was
+  // retired in plan 02 Phase U2. Throws ApiError on failure so the form can
+  // surface the message.
   async login(body: { email: string; password: string }): Promise<void> {
-    await authPost("/auth/login", body);
-  },
-  async register(body: {
-    email: string;
-    password: string;
-    name?: string;
-  }): Promise<void> {
-    await authPost("/auth/register", body);
+    await authPost("/api/auth/dev-login", body);
   },
 
   // ── Orgs ───────────────────────────────────────────────────────────────
@@ -449,14 +459,14 @@ export const api = {
     projectId: string,
     opts: { title?: string; planMode?: boolean },
   ): Promise<Session> {
-    return request(`/projects/${encodeURIComponent(projectId)}/sessions`, SessionSchema, {
+    return request(`/projects/${encodeURIComponent(projectId)}/sessions`, SessionParser, {
       method: "POST",
       body: opts,
     });
   },
 
   session(sessionId: string, signal?: AbortSignal): Promise<Session> {
-    return request(`/sessions/${encodeURIComponent(sessionId)}`, SessionSchema, { signal });
+    return request(`/sessions/${encodeURIComponent(sessionId)}`, SessionParser, { signal });
   },
 
   /** The session's RESOLVED effective model params (org⊕project⊕plugins), shown
@@ -730,7 +740,8 @@ export const api = {
   },
 };
 
-/** URL of the session SSE stream (relative; same-origin via the proxy). */
+/** URL of the session SSE stream (relative; same-origin). The wire carries the
+ *  runtime's snake_case event DTO — see src/session/runtime-events.ts. */
 export function eventsUrl(sessionId: string): string {
-  return `/bff/sessions/${encodeURIComponent(sessionId)}/events`;
+  return `/api/sessions/${encodeURIComponent(sessionId)}/events`;
 }
