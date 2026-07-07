@@ -48,7 +48,7 @@ test.describe("IDE session view", () => {
     await tree.getByText("README.md").click();
 
     // The read view (CodeMirror) mounts once the file loads, and its content
-    // (from the mocked /bff/.../file response) renders.
+    // (from the mocked /api/.../file response) renders.
     const reader = page.getByTestId("cm-read");
     await expect(reader).toBeVisible();
     await expect(reader.getByText("Hello from the mocked working copy.")).toBeVisible();

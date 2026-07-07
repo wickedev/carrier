@@ -96,6 +96,10 @@ type SessionMeta struct {
 	CreatedAt time.Time `json:"created_at"`
 	LastSeq   int       `json:"last_seq"`
 	Cost      float64   `json:"cost"`
+	// Owner is the tenant that created the session. It survives restarts so
+	// resume and listing can enforce tenant isolation; empty on sessions
+	// created before ownership was recorded.
+	Owner string `json:"owner,omitempty"`
 }
 
 // Store is the durable, append-only home for session state.
@@ -119,6 +123,10 @@ type Store interface {
 
 	// GetReplacement returns the replacement for a tool call, if present.
 	GetReplacement(ctx context.Context, sid SessionID, toolCallID string) (Replacement, bool, error)
+
+	// SetOwner records the owning tenant on the session's index entry,
+	// creating the entry if the session has no records yet.
+	SetOwner(ctx context.Context, sid SessionID, owner string) error
 
 	// Index returns the metadata index for listing and resume.
 	Index() Index

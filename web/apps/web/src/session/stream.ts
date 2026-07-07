@@ -1,25 +1,23 @@
 import { create, type StoreApi } from "zustand";
-import {
-  SessionEventSchema,
-  type SessionEvent,
-  type SessionStatus,
-} from "@carrier/contract";
+import { type SessionEvent, type SessionStatus } from "@carrier/contract";
+import { normalizeEvent } from "./runtime-events";
 
 /**
  * SessionStream — the live event store for one Carrier session.
  *
  * Design
  * ------
- * The store is fed by an `EventSource` to `/bff/sessions/:id/events`. The BFF
- * replays history then streams live events, so on reconnect we receive an
- * overlapping prefix. Correctness rests on the reducer, which is deliberately
- * separated from transport so it can be unit-tested by injecting events:
+ * The store is fed by an `EventSource` to `/api/sessions/:id/events`. The
+ * server replays history then streams live events, so on reconnect we receive
+ * an overlapping prefix. Correctness rests on the reducer, which is
+ * deliberately separated from transport so it can be unit-tested by injecting
+ * events:
  *
  *  - **Ordering:** events carry a monotonic `seq`. We keep `events` sorted by
  *    `seq` and insert each new event at its correct position (binary search),
  *    so out-of-order delivery still yields an ordered log.
  *  - **Dedupe:** a `Set<number>` of seen `seq` values drops replays. (Carrier
- *    history + live can overlap; the BFF history replay relies on this.)
+ *    history + live can overlap; the server's history replay relies on this.)
  *  - **Status derivation:** the latest `status` event wins; `error` implies a
  *    terminated-ish degraded state is surfaced separately via `lastError`.
  *  - **Approval correlation:** `approval_request` events accumulate into a
@@ -200,12 +198,13 @@ export const createSessionStreamStore = (): SessionStreamStore =>
     pendingQuestions: [],
 
     ingest(raw) {
-      const parsed = SessionEventSchema.safeParse(raw);
-      if (!parsed.success) {
-        // Drop malformed frames rather than poisoning the log.
-        return;
-      }
-      get().ingestEvent(parsed.data);
+      // The wire is the runtime's snake_case event DTO; adapt it to the
+      // contract SessionEvent here (the app's single adaptation point).
+      // Unknown kinds and malformed frames are dropped rather than poisoning
+      // the log.
+      const event = normalizeEvent(raw);
+      if (!event) return;
+      get().ingestEvent(event);
     },
 
     ingestEvent(event) {
@@ -286,7 +285,7 @@ export interface ConnectOptions {
 /**
  * Open a managed SSE connection feeding the store. Returns a disposer that
  * closes the connection and cancels any pending reconnect. Reconnect relies on
- * BFF history replay + seq dedupe to recover missed events.
+ * the server's history replay + seq dedupe to recover missed events.
  */
 export function connectSessionStream(
   url: string,

@@ -36,7 +36,7 @@ export function SessionPage() {
   const projectQ = useProject(project);
   const repoBound = projectQ.data ? Boolean(projectQ.data.repo) : undefined;
   // Effective model-param defaults shown (as real values) in the composer. The
-  // BFF resolves them exactly as session creation does (org⊕project⊕plugins,
+  // server resolves them exactly as session creation does (org⊕project⊕plugins,
   // engine default filled in), so the composer never shows the wrong model when
   // the default lives at org scope. A loading fallback keeps the face stable.
   const modelDefaultsQ = useSessionModelDefaults(sessionId, { retry: false });
@@ -123,7 +123,7 @@ export function SessionPage() {
           void qc.invalidateQueries({ queryKey: qk.diff(sessionId, e.path) });
         }
       } else if (e.kind === "title") {
-        // The runtime auto-generated a session title (the BFF has already
+        // The runtime auto-generated a session title (the control plane has already
         // persisted it). Refresh the session detail (drives the TopBar title)
         // and the project's session list (renders s.title).
         void qc.invalidateQueries({ queryKey: qk.session(sessionId) });
@@ -190,7 +190,7 @@ export function SessionPage() {
   };
 
   // Approval timeout (Req 11.4): an unanswered approval auto-denies. Deliver the
-  // timeout-denial to the BFF (best-effort) and clear it from the pending list.
+  // timeout-denial to the server (best-effort) and clear it from the pending list.
   const onApprovalExpire = (reqId: string) => {
     void api.approve(sessionId, reqId, false).catch(() => undefined);
     stream.getState().resolveApproval(reqId);

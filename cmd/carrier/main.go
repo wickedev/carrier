@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"github.com/wickedev/carrier/internal/agent"
+	"github.com/wickedev/carrier/internal/api"
 	"github.com/wickedev/carrier/internal/bay"
+	"github.com/wickedev/carrier/internal/cp"
 	"github.com/wickedev/carrier/internal/engine"
 	"github.com/wickedev/carrier/internal/flight"
 	"github.com/wickedev/carrier/internal/memory"
@@ -34,6 +36,7 @@ import (
 	"github.com/wickedev/carrier/internal/subagent"
 	"github.com/wickedev/carrier/internal/tool"
 	"github.com/wickedev/carrier/internal/tower"
+	"github.com/wickedev/carrier/internal/webui"
 )
 
 const systemPrompt = "You are a coding agent running inside Carrier."
@@ -133,9 +136,23 @@ var newGeminiEngine = func() (engine.Engine, error) {
 	return eng, nil
 }
 
+// dataDir returns the durable data root. CARRIER_DATA_DIR wins; otherwise it
+// falls back to the legacy os.TempDir()/carrier location, which does not
+// survive reboots — hence the warning.
+func dataDir() string {
+	dir := os.Getenv("CARRIER_DATA_DIR")
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "carrier")
+		fmt.Fprintf(os.Stderr, "carrier: CARRIER_DATA_DIR not set; data lives in temp dir %s — set CARRIER_DATA_DIR for durable deployments\n", dir)
+	}
+	return dir
+}
+
 // buildRuntime assembles the shared Store, Engine, Executor, and durable Memory.
 func buildRuntime() (*runtime, error) {
-	st, err := store.NewFileStore(filepath.Join(os.TempDir(), "carrier", "sessions"))
+	dir := dataDir()
+	fmt.Fprintf(os.Stderr, "carrier: data dir %s\n", dir)
+	st, err := store.NewFileStore(filepath.Join(dir, "sessions"))
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +201,9 @@ func (rt *runtime) baseConfig() flight.Config {
 		Engine: rt.engine, Store: rt.store, Tools: reg, Exec: rt.baseExec,
 		MaxConcurrent: 8, MaxDepth: 3,
 	})
-	reg.Register(subagent.NewTaskTool(spawner))
+	// No background-job registry in the one-shot base config; the task tool
+	// degrades to synchronous-only when jobs is nil.
+	reg.Register(subagent.NewTaskTool(spawner, nil))
 	return flight.Config{
 		System:        rt.defaultSystem,
 		Memory:        rt.defaultMemory,
@@ -236,7 +255,61 @@ func serve() error {
 	}
 	srv := server.New(tw, factory, rt.store, map[string]string{token: "default"})
 
-	httpSrv := &http.Server{Addr: addr, Handler: srv.Handler()}
+	// Control-plane store + browser API (plan 02 Phase U2). DATABASE_URL
+	// selects external Postgres; the default is embedded SQLite in the data
+	// dir. API surface rule: /v1/* machine (bearer, unchanged), /api/* browser
+	// (signed cookie).
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dir := dataDir()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+		dbURL = filepath.Join(dir, "carrier.db")
+	}
+	cpdb, err := cp.Open(dbURL)
+	if err != nil {
+		return err
+	}
+	defer cpdb.Close()
+	apiCfg := api.ConfigFromEnv()
+	// Plugin artifact store (plan 02 Phase U4): PLUGIN_ARTIFACTS_ROOT env (BFF
+	// name kept, bff config.ts:58-61) or dataDir()/plugins. The layout is
+	// filename == "sha256-<hex>" digest — identical to what the wasm loader's
+	// CASResolver expects, so pointing CARRIER_PLUGIN_CACHE at the same
+	// directory makes published plugins loadable without a copy step.
+	if apiCfg.PluginArtifactsRoot == "" {
+		apiCfg.PluginArtifactsRoot = filepath.Join(dataDir(), "plugins")
+	}
+	browser := api.New(cpdb, apiCfg)
+	if err := browser.SeedDevUser(); err != nil {
+		return fmt.Errorf("seed dev user: %w", err)
+	}
+
+	// Workspace root for project bases + per-session working copies (plan 02
+	// Phase U3): WORKSPACE_ROOT env (BFF name kept) or dataDir()/workspaces.
+	wsRoot := os.Getenv("WORKSPACE_ROOT")
+	if wsRoot == "" {
+		wsRoot = filepath.Join(dataDir(), "workspaces")
+	}
+	// Wire the /api control plane onto the in-process runtime. "default" is
+	// the tenant the single CARRIER_TOKEN maps to (server.New above), so /api
+	// sessions and /v1 sessions share one owner. AttachRuntime also registers
+	// the session-end hook that finalizes session/run rows.
+	browser.AttachRuntime(srv, &cp.Workspace{Root: wsRoot}, "default")
+	// Usage recording source (plan 02 Phase U4 step 3): the Store's session
+	// metadata index prices a session at end time (SessionMeta.Cost) without
+	// touching internal/server.
+	browser.SetUsageIndex(rt.store.Index())
+
+	root := http.NewServeMux()
+	root.Handle("/api/", browser.Handler())
+	root.Handle("/v1/", srv.Handler()) // machine API: unchanged
+	// Everything else is the embedded SPA with client-side-route fallback
+	// (plan 02 Phase U5) — the single-binary "/" surface.
+	root.Handle("/", webui.Handler())
+
+	httpSrv := &http.Server{Addr: addr, Handler: root}
 
 	go func() {
 		<-ctx.Done()

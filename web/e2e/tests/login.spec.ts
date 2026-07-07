@@ -10,7 +10,7 @@ test.describe("login page", () => {
     await expect(page.getByRole("heading", { name: "Carrier" })).toBeVisible();
     const cta = page.getByRole("link", { name: /sign in with github/i });
     await expect(cta).toBeVisible();
-    // The CTA points at the BFF OAuth start endpoint.
-    await expect(cta).toHaveAttribute("href", "/auth/github");
+    // The CTA points at the unified server's OAuth start endpoint.
+    await expect(cta).toHaveAttribute("href", "/api/auth/github");
   });
 });

@@ -343,6 +343,26 @@ func (fs *FileStore) loadIndex() error {
 	return nil
 }
 
+// SetOwner records the owning tenant on the session's index entry, creating
+// the entry if the session has no records yet. touchIndex preserves the field
+// on subsequent appends.
+func (fs *FileStore) SetOwner(ctx context.Context, sid SessionID, owner string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	m, ok := fs.index[sid]
+	if !ok {
+		m = SessionMeta{
+			SessionID: sid,
+			Status:    StatusActive,
+			CreatedAt: time.Now().UTC(),
+		}
+	}
+	m.Owner = owner
+	fs.index[sid] = m
+	return fs.flushIndexLocked()
+}
+
 // touchIndex updates the index entry for a session after an append.
 func (fs *FileStore) touchIndex(sid SessionID, seq int, ts time.Time) error {
 	fs.mu.Lock()

@@ -444,3 +444,50 @@ func TestSeqContinuesAcrossReopen(t *testing.T) {
 		t.Fatalf("log file missing: %v", err)
 	}
 }
+
+// Ownership is durable: recorded before any append creates the entry,
+// preserved by touchIndex, and visible after reopen.
+func TestSetOwnerPersists(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	sid := SessionID("owned")
+
+	fs, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if err := fs.SetOwner(ctx, sid, "tenant-a"); err != nil {
+		t.Fatalf("SetOwner: %v", err)
+	}
+	if err := fs.Append(ctx, sid, Record{Kind: KindTurn, Role: agent.RoleUser, Text: "hi"}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	fs2, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	m, ok, err := fs2.Get(ctx, sid)
+	if err != nil || !ok {
+		t.Fatalf("Get after reopen: ok=%v err=%v", ok, err)
+	}
+	if m.Owner != "tenant-a" {
+		t.Fatalf("Owner = %q, want tenant-a", m.Owner)
+	}
+	if m.LastSeq != 1 {
+		t.Fatalf("LastSeq = %d, want 1 (append must preserve owner)", m.LastSeq)
+	}
+
+	// Re-owning updates the same entry.
+	if err := fs2.SetOwner(ctx, sid, "tenant-b"); err != nil {
+		t.Fatalf("SetOwner again: %v", err)
+	}
+	fs3, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("reopen 2: %v", err)
+	}
+	m, ok, err = fs3.Get(ctx, sid)
+	if err != nil || !ok || m.Owner != "tenant-b" {
+		t.Fatalf("Owner after re-own = %q ok=%v err=%v, want tenant-b", m.Owner, ok, err)
+	}
+}

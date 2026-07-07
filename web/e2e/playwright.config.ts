@@ -3,14 +3,16 @@ import { defineConfig, devices } from "@playwright/test";
 /**
  * Route-mocked E2E for the Carrier web client.
  *
- * There is no real backend in this suite: every `/bff/*` and `/auth/*` request
- * is intercepted with `page.route(...)` (see `tests/fixtures.ts`) and fulfilled
- * with canned JSON / SSE matching `@carrier/contract`. The `webServer` below
- * builds and previews the *real* `@carrier/web` bundle so flows run against the
- * actual frontend, deterministically, without a BFF / Carrier / DB.
+ * There is no real backend in this suite: every `/api/*` request is
+ * intercepted with `page.route(...)` (see `tests/fixtures.ts`) and fulfilled
+ * with canned JSON matching `@carrier/contract` (SSE frames use the runtime's
+ * snake_case wire DTO, which the app normalizes client-side). The `webServer`
+ * below builds and previews the *real* `@carrier/web` bundle so flows run
+ * against the actual frontend, deterministically, without a carrier server or
+ * DB.
  */
 
-const PORT = 4173;
+const PORT = 34173;
 const baseURL = `http://localhost:${PORT}`;
 
 export default defineConfig({

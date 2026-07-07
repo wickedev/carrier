@@ -20,7 +20,7 @@ import {
  * `manage`) plus a list whose rows expose an enable toggle and a delete control.
  * All sections share the same `{ scope, ownerKey, manage }` props; `scope`
  * selects the org-vs-project REST base and `ownerKey` is the org slug or project
- * id (the BFF resolves either).
+ * id (the server resolves either).
  */
 export interface SectionProps {
   scope: ConfigScope;

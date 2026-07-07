@@ -4,11 +4,11 @@ import { Button, buttonVariants } from "@carrier/ui";
 import { Input } from "../components/primitives";
 import { api } from "../api/client";
 
-/** Human-readable messages for the BFF's auth error codes. */
+/** Human-readable messages for the server's auth error codes. */
 const ERROR_LABELS: Record<string, string> = {
   invalid_credentials: "Incorrect email or password.",
-  email_taken: "An account with that email already exists.",
-  invalid_body: "Please enter a valid email and a password (min 8 characters).",
+  invalid_body: "Please enter a valid email and password.",
+  "dev login disabled": "Password sign-in is disabled on this server. Use GitHub.",
 };
 
 // In dev only (never in a production build — import.meta.env.DEV is false there),
@@ -25,12 +25,12 @@ const DEV_PASSWORD = import.meta.env.DEV
   ? (devEnv.VITE_DEV_PASSWORD ?? "carrierdev")
   : "";
 
-/** /login — email/password (with a dev default) plus GitHub SSO. */
+/** /login — email/password dev sign-in (seeded via DEV_USER_EMAIL/PASSWORD on
+ *  the server) plus GitHub SSO. The BFF-era self-serve register flow was
+ *  retired with the unified server (plan 02 Phase U2: dev-login + OAuth). */
 export function LoginPage() {
-  const [mode, setMode] = React.useState<"login" | "register">("login");
   const [email, setEmail] = React.useState(DEV_EMAIL);
   const [password, setPassword] = React.useState(DEV_PASSWORD);
-  const [name, setName] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState(false);
 
@@ -39,11 +39,7 @@ export function LoginPage() {
     setBusy(true);
     setError(null);
     try {
-      if (mode === "login") {
-        await api.login({ email, password });
-      } else {
-        await api.register({ email, password, name: name || undefined });
-      }
+      await api.login({ email, password });
       // Reload so the root loader re-fetches /me with the new session cookie.
       window.location.assign("/");
     } catch (err) {
@@ -58,9 +54,7 @@ export function LoginPage() {
       <div className="flex flex-col items-center gap-2">
         <h1 className="font-display text-2xl font-bold uppercase tracking-[0.15em]">Carrier</h1>
         <p className="text-xs uppercase tracking-[0.1em] text-fg-muted">
-          {mode === "login"
-            ? "Sign in to access your projects."
-            : "Create your account."}
+          Sign in to access your projects.
         </p>
       </div>
 
@@ -69,15 +63,6 @@ export function LoginPage() {
         className="flex w-72 flex-col gap-3"
         data-testid="password-auth-form"
       >
-        {mode === "register" ? (
-          <Input
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Name (optional)"
-            aria-label="Name"
-            autoComplete="name"
-          />
-        ) : null}
         <Input
           type="email"
           required
@@ -94,7 +79,7 @@ export function LoginPage() {
           onChange={(e) => setPassword(e.target.value)}
           placeholder="Password"
           aria-label="Password"
-          autoComplete={mode === "login" ? "current-password" : "new-password"}
+          autoComplete="current-password"
         />
         {error ? (
           <p className="text-sm text-danger" role="alert">
@@ -106,24 +91,11 @@ export function LoginPage() {
           disabled={busy || !email || !password}
           className="btn-primary"
         >
-          {mode === "login" ? "Sign in" : "Create account"}
+          Sign in
         </Button>
       </form>
 
-      <button
-        type="button"
-        className="text-xs uppercase tracking-[0.1em] text-fg-muted hover:underline focus-ring"
-        onClick={() => {
-          setMode((m) => (m === "login" ? "register" : "login"));
-          setError(null);
-        }}
-      >
-        {mode === "login"
-          ? "Need an account? Register"
-          : "Already have an account? Sign in"}
-      </button>
-
-      <a href="/auth/github" className={buttonVariants({ variant: "outline" })}>
+      <a href="/api/auth/github" className={buttonVariants({ variant: "outline" })}>
         <Github className="h-4 w-4" aria-hidden />
         Sign in with GitHub
       </a>

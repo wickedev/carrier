@@ -88,6 +88,73 @@ type callToolResult struct {
 	IsError bool          `json:"isError"`
 }
 
+// --- Resources ----------------------------------------------------------------
+
+// ResourceDef mirrors an MCP resource descriptor from resources/list.
+type ResourceDef struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
+}
+
+type listResourcesResult struct {
+	Resources []ResourceDef `json:"resources"`
+}
+
+type readResourceParams struct {
+	URI string `json:"uri"`
+}
+
+// resourceContents is one element of a resources/read result. Servers return
+// either Text or a base64 Blob depending on the resource's MIME type.
+type resourceContents struct {
+	URI      string `json:"uri"`
+	MIMEType string `json:"mimeType,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Blob     string `json:"blob,omitempty"`
+}
+
+type readResourceResult struct {
+	Contents []resourceContents `json:"contents"`
+}
+
+// --- Prompts ------------------------------------------------------------------
+
+// PromptArg describes one argument a prompt template accepts.
+type PromptArg struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+// PromptDef mirrors an MCP prompt descriptor from prompts/list.
+type PromptDef struct {
+	Name        string      `json:"name"`
+	Description string      `json:"description,omitempty"`
+	Arguments   []PromptArg `json:"arguments,omitempty"`
+}
+
+type listPromptsResult struct {
+	Prompts []PromptDef `json:"prompts"`
+}
+
+type getPromptParams struct {
+	Name      string            `json:"name"`
+	Arguments map[string]string `json:"arguments,omitempty"`
+}
+
+// promptMessage is one templated message returned by prompts/get.
+type promptMessage struct {
+	Role    string      `json:"role"`
+	Content contentItem `json:"content"`
+}
+
+type getPromptResult struct {
+	Description string          `json:"description,omitempty"`
+	Messages    []promptMessage `json:"messages"`
+}
+
 // --- Client -------------------------------------------------------------------
 
 // Client is a minimal MCP client over a single Transport. It is intended to be
@@ -101,6 +168,7 @@ type Client struct {
 	mu          sync.Mutex
 	nextID      int64
 	initialized bool
+	caps        map[string]any // server capabilities from the initialize result
 }
 
 // ClientConfig configures a Client.
@@ -221,8 +289,22 @@ func (c *Client) Initialize(ctx context.Context) (initializeResult, error) {
 	if err := c.notify("notifications/initialized", struct{}{}); err != nil {
 		return res, err
 	}
+	c.caps = res.Capabilities
 	c.initialized = true
 	return res, nil
+}
+
+// Supports reports whether the server advertised the named capability (e.g.
+// "resources", "prompts", "tools") in its initialize result. It is safe to call
+// after Initialize.
+func (c *Client) Supports(capability string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.caps == nil {
+		return false
+	}
+	_, ok := c.caps[capability]
+	return ok
 }
 
 // ListTools fetches the server's advertised tools via tools/list.
@@ -250,6 +332,58 @@ func (c *Client) CallTool(ctx context.Context, name string, args map[string]any)
 	}
 	var res callToolResult
 	err := c.call(ctx, "tools/call", callToolParams{Name: name, Arguments: args}, &res)
+	return res, err
+}
+
+// ListResources fetches the server's resources via resources/list.
+func (c *Client) ListResources(ctx context.Context) ([]ResourceDef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		return nil, errors.New("mcp: client not initialized")
+	}
+	var res listResourcesResult
+	if err := c.call(ctx, "resources/list", struct{}{}, &res); err != nil {
+		return nil, err
+	}
+	return res.Resources, nil
+}
+
+// ReadResource fetches a single resource's contents via resources/read.
+func (c *Client) ReadResource(ctx context.Context, uri string) (readResourceResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		return readResourceResult{}, errors.New("mcp: client not initialized")
+	}
+	var res readResourceResult
+	err := c.call(ctx, "resources/read", readResourceParams{URI: uri}, &res)
+	return res, err
+}
+
+// ListPrompts fetches the server's prompt templates via prompts/list.
+func (c *Client) ListPrompts(ctx context.Context) ([]PromptDef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		return nil, errors.New("mcp: client not initialized")
+	}
+	var res listPromptsResult
+	if err := c.call(ctx, "prompts/list", struct{}{}, &res); err != nil {
+		return nil, err
+	}
+	return res.Prompts, nil
+}
+
+// GetPrompt renders a prompt template via prompts/get.
+func (c *Client) GetPrompt(ctx context.Context, name string, args map[string]string) (getPromptResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		return getPromptResult{}, errors.New("mcp: client not initialized")
+	}
+	var res getPromptResult
+	err := c.call(ctx, "prompts/get", getPromptParams{Name: name, Arguments: args}, &res)
 	return res, err
 }
 

@@ -29,6 +29,13 @@ import {
   Image as ImageIcon,
   Stethoscope,
   PackageSearch,
+  Boxes,
+  PackageOpen,
+  MessagesSquare,
+  MessageSquareText,
+  Bot,
+  Activity,
+  Ban,
 } from "lucide-react";
 import { Card, Badge, CardHeader } from "../primitives";
 
@@ -63,6 +70,14 @@ const TOOL_ICON: Record<string, typeof Wrench> = {
   todo_write: ListChecks,
   todo_read: ListChecks,
   ask_user: MessageCircleQuestion,
+  task: Bot,
+  task_status: Activity,
+  task_output: ScrollText,
+  task_kill: Ban,
+  list_mcp_resources: Boxes,
+  read_mcp_resource: PackageOpen,
+  list_mcp_prompts: MessagesSquare,
+  get_mcp_prompt: MessageSquareText,
 };
 
 /** A compact view of a tool call: a one-line `primary` arg for the header, and
@@ -123,6 +138,22 @@ function toolCallView(name: string, input: unknown): { primary: string; body: st
       return { primary: s("query"), body: null };
     case "ask_user":
       return { primary: s("question"), body: null };
+    case "task":
+      return {
+        primary: s("description") || (o.background ? "background" : "") || s("agent"),
+        body: s("prompt") || null,
+      };
+    case "task_status":
+    case "task_output":
+    case "task_kill":
+      return { primary: s("task_id"), body: null };
+    case "list_mcp_resources":
+    case "list_mcp_prompts":
+      return { primary: s("server"), body: null };
+    case "read_mcp_resource":
+      return { primary: `${s("server")} ${s("uri")}`.trim(), body: null };
+    case "get_mcp_prompt":
+      return { primary: `${s("server")} ${s("name")}`.trim(), body: null };
     default:
       return { primary: "", body: formatInput(input) };
   }

@@ -3,7 +3,7 @@ import { installMocks } from "./fixtures";
 
 test.describe("auth guard", () => {
   test("unauthenticated visit to / redirects to /login", async ({ page }) => {
-    // `/bff/me` → 401: the root loader throws a redirect to /login.
+    // `/api/me` → 401: the root loader throws a redirect to /login.
     await installMocks(page, { authenticated: false });
 
     await page.goto("/");
