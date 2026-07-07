@@ -361,6 +361,78 @@ func TestRestartRecoveryReEnqueues(t *testing.T) {
 	}
 }
 
+// A verified delivery dropped because the queue was full must still be
+// processed WITHOUT a restart: the periodic sweeper re-scans the durable table
+// and re-enqueues NULL-outcome rows. Regression for "accepted but never
+// processed under queue pressure".
+func TestSweeperReprocessesDroppedDelivery(t *testing.T) {
+	a, _ := newTestAPI(t, devConfig())
+
+	// Shrink the sweep interval for the test; restore after.
+	orig := webhookSweepInterval
+	webhookSweepInterval = 100 * time.Millisecond
+	defer func() { webhookSweepInterval = orig }()
+
+	sourceID := newID()
+	if err := a.db.CreateWebhookSource(context.Background(), cp.WebhookSource{
+		ID: sourceID, OrgID: "org-1", Provider: "github", SigningSecretEnc: "x",
+	}); err != nil {
+		t.Fatalf("seed source: %v", err)
+	}
+	// A NULL-outcome delivery that the fast path never enqueued (simulating a
+	// drop under queue pressure): it exists durably but was never queued.
+	deliveryID := newID()
+	if err := a.db.CreateDelivery(context.Background(), cp.Delivery{
+		ID: deliveryID, SourceID: sourceID, Provider: "github",
+		SignatureOK: true, EventType: "issues", PayloadJSON: "{}", Outcome: nil,
+	}); err != nil {
+		t.Fatalf("seed delivery: %v", err)
+	}
+
+	// The fake seam records the id AND sets a terminal outcome, mirroring the
+	// real router — so a processed delivery drops out of the unprocessed set and
+	// is not swept again (otherwise the sweeper would re-enqueue it forever).
+	processed := make(chan string, 4)
+	a.processDelivery = func(ctx context.Context, id string) {
+		_ = a.db.SetDeliveryOutcome(ctx, id, "no_match", nil)
+		processed <- id
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.StartWebhookWorker(ctx)
+
+	// First pass (immediate) picks it up; but even if it hadn't, a later tick
+	// would. Assert it is processed within a few sweep intervals.
+	select {
+	case id := <-processed:
+		if id != deliveryID {
+			t.Fatalf("swept id = %q, want %q", id, deliveryID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sweeper never re-enqueued the dropped delivery")
+	}
+
+	// And it keeps sweeping: a SECOND unprocessed delivery inserted after the
+	// worker started is also picked up on a later tick (proves it's periodic,
+	// not a one-shot boot scan).
+	deliveryID2 := newID()
+	if err := a.db.CreateDelivery(context.Background(), cp.Delivery{
+		ID: deliveryID2, SourceID: sourceID, Provider: "github",
+		SignatureOK: true, EventType: "issues", PayloadJSON: "{}", Outcome: nil,
+	}); err != nil {
+		t.Fatalf("seed delivery 2: %v", err)
+	}
+	select {
+	case id := <-processed:
+		if id != deliveryID2 {
+			t.Fatalf("second swept id = %q, want %q", id, deliveryID2)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic sweeper did not pick up a delivery inserted after boot")
+	}
+}
+
 func TestWorkerRespectsContextCancellation(t *testing.T) {
 	a, _ := newTestAPI(t, devConfig())
 	done := make(chan struct{})

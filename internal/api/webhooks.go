@@ -257,25 +257,32 @@ func (a *API) WebhookHandler() http.Handler {
 
 // ── async queue + worker (Phase 2 plumbing; Phase 3 fills processDelivery) ───
 
+// webhookSweepInterval is how often the sweeper re-scans the durable delivery
+// table for NULL-outcome rows the fast-path queue never processed. A package
+// var so tests can shorten it.
+var webhookSweepInterval = 30 * time.Second
+
 // enqueueDelivery hands a persisted delivery id to the worker without blocking
-// the request path. If the buffer is full the id is dropped and logged —
-// restart recovery (ListUnprocessedDeliveries) re-enqueues anything the router
-// never classified, so a NULL-outcome delivery is never permanently lost.
+// the request path. If the buffer is full the id is dropped and logged — the
+// delivery row is already durably persisted with a NULL outcome, so the sweeper
+// (ListUnprocessedDeliveries) re-enqueues it on its next pass. The DB, not the
+// in-memory queue, is the source of truth: a verified delivery is never lost,
+// only delayed under sustained queue pressure.
 func (a *API) enqueueDelivery(id string) {
 	select {
 	case a.webhookQueue <- id:
 	default:
-		fmt.Fprintf(os.Stderr, "carrier: webhook queue full, dropping delivery %s (restart recovery will re-enqueue)\n", id)
+		fmt.Fprintf(os.Stderr, "carrier: webhook queue full, dropping delivery %s (sweeper will re-enqueue)\n", id)
 	}
 }
 
-// StartWebhookWorker launches the async delivery worker and the restart-recovery
-// scan. Both goroutines exit when ctx is cancelled (serve() passes its base
+// StartWebhookWorker launches the async delivery worker and the durable-delivery
+// sweeper. Both goroutines exit when ctx is cancelled (serve() passes its base
 // signal context, so they stop on shutdown). Safe to call once per API.
 func (a *API) StartWebhookWorker(ctx context.Context) {
 	fmt.Fprintln(os.Stderr, "carrier: webhook delivery worker started")
 	go a.webhookWorkerLoop(ctx)
-	go a.recoverUnprocessedDeliveries(ctx)
+	go a.sweepUnprocessedDeliveries(ctx)
 }
 
 func (a *API) webhookWorkerLoop(ctx context.Context) {
@@ -289,13 +296,31 @@ func (a *API) webhookWorkerLoop(ctx context.Context) {
 	}
 }
 
-// recoverUnprocessedDeliveries re-enqueues deliveries the router never
-// classified (outcome IS NULL) after a restart. Runs in its own goroutine so
-// the worker loop is already draining as ids are re-queued.
-func (a *API) recoverUnprocessedDeliveries(ctx context.Context) {
+// sweepUnprocessedDeliveries re-enqueues deliveries the fast-path queue never
+// processed (outcome IS NULL) — both those dropped when the buffer was full and
+// those left over from a crash before classification. It runs once immediately
+// (restart recovery) and then every webhookSweepInterval so a drop under queue
+// pressure is retried WITHOUT waiting for a restart. Re-enqueuing an id that is
+// already queued or in flight is harmless: the single worker drains serially and
+// routeDelivery early-returns once an outcome exists.
+func (a *API) sweepUnprocessedDeliveries(ctx context.Context) {
+	a.sweepOnce(ctx)
+	t := time.NewTicker(webhookSweepInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.sweepOnce(ctx)
+		}
+	}
+}
+
+func (a *API) sweepOnce(ctx context.Context) {
 	dls, err := a.db.ListUnprocessedDeliveries(ctx)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "carrier: webhook: restart recovery scan failed: %v\n", err)
+		fmt.Fprintf(os.Stderr, "carrier: webhook: sweep scan failed: %v\n", err)
 		return
 	}
 	for _, dl := range dls {
@@ -307,7 +332,7 @@ func (a *API) recoverUnprocessedDeliveries(ctx context.Context) {
 		a.enqueueDelivery(dl.ID)
 	}
 	if len(dls) > 0 {
-		fmt.Fprintf(os.Stderr, "carrier: webhook: re-enqueued %d unprocessed deliveries\n", len(dls))
+		fmt.Fprintf(os.Stderr, "carrier: webhook: sweeper re-enqueued %d unprocessed deliveries\n", len(dls))
 	}
 }
 
