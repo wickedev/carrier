@@ -33,7 +33,7 @@ func forEachDialect(t *testing.T, fn func(t *testing.T, db *DB)) {
 			t.Fatalf("Open(%q) = %v", url, err)
 		}
 		defer db.Close()
-		for _, table := range []string{"run", "membership", "org", "account"} {
+		for _, table := range []string{"api_key", "delivery", "automation", "webhook_source", "run", "membership", "org", "account"} {
 			if _, err := db.Exec("DELETE FROM " + table); err != nil {
 				t.Fatalf("clear %s: %v", table, err)
 			}

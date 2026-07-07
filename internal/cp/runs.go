@@ -25,9 +25,16 @@ const (
 
 // Run trigger sources.
 const (
-	TriggerManual = "manual"
-	TriggerAPI    = "api"
+	TriggerManual  = "manual"
+	TriggerAPI     = "api"
+	TriggerWebhook = "webhook"
+	TriggerCron    = "cron"
 )
+
+// triggerSources is the set of valid run trigger sources.
+var triggerSources = map[string]bool{
+	TriggerManual: true, TriggerAPI: true, TriggerWebhook: true, TriggerCron: true,
+}
 
 // runStatuses is the set of valid run statuses; the terminal ones stamp
 // finished_at.
@@ -42,7 +49,7 @@ type Run struct {
 	ID            string
 	ProjectID     string
 	SessionID     *string // nil until the run's session is opened
-	TriggerSource string  // TriggerManual | TriggerAPI
+	TriggerSource string  // TriggerManual | TriggerAPI | TriggerWebhook | TriggerCron
 	TriggerRef    *string // e.g. the API key id or webhook delivery id
 	Status        string
 	CreatedAt     string
@@ -50,6 +57,7 @@ type Run struct {
 	FinishedAt    *string
 	CostUSD       *float64
 	OutcomeJSON   *string
+	AutomationID  *string // nil unless a webhook/cron automation created this run
 }
 
 // CreateRun inserts r. Empty CreatedAt defaults to Now(); empty Status
@@ -59,7 +67,7 @@ func (d *DB) CreateRun(ctx context.Context, r Run) error {
 	if r.ID == "" || r.ProjectID == "" {
 		return fmt.Errorf("cp: create run: id and project_id are required")
 	}
-	if r.TriggerSource != TriggerManual && r.TriggerSource != TriggerAPI {
+	if !triggerSources[r.TriggerSource] {
 		return fmt.Errorf("cp: create run: invalid trigger_source %q", r.TriggerSource)
 	}
 	if r.Status == "" {
@@ -72,10 +80,10 @@ func (d *DB) CreateRun(ctx context.Context, r Run) error {
 		r.CreatedAt = Now()
 	}
 	_, err := d.ExecContext(ctx, d.Rebind(
-		`INSERT INTO run (id, project_id, session_id, trigger_source, trigger_ref, status, created_at, started_at, finished_at, cost_usd, outcome_json)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+		`INSERT INTO run (id, project_id, session_id, trigger_source, trigger_ref, status, created_at, started_at, finished_at, cost_usd, outcome_json, automation_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
 		r.ID, r.ProjectID, r.SessionID, r.TriggerSource, r.TriggerRef,
-		r.Status, r.CreatedAt, r.StartedAt, r.FinishedAt, r.CostUSD, r.OutcomeJSON,
+		r.Status, r.CreatedAt, r.StartedAt, r.FinishedAt, r.CostUSD, r.OutcomeJSON, r.AutomationID,
 	)
 	if err != nil {
 		return fmt.Errorf("cp: create run: %w", err)
@@ -83,14 +91,14 @@ func (d *DB) CreateRun(ctx context.Context, r Run) error {
 	return nil
 }
 
-const runColumns = `id, project_id, session_id, trigger_source, trigger_ref, status, created_at, started_at, finished_at, cost_usd, outcome_json`
+const runColumns = `id, project_id, session_id, trigger_source, trigger_ref, status, created_at, started_at, finished_at, cost_usd, outcome_json, automation_id`
 
 // scanRun scans one run row from a *sql.Row or *sql.Rows.
 func scanRun(scan func(dest ...any) error) (Run, error) {
 	var r Run
 	err := scan(
 		&r.ID, &r.ProjectID, &r.SessionID, &r.TriggerSource, &r.TriggerRef,
-		&r.Status, &r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.CostUSD, &r.OutcomeJSON,
+		&r.Status, &r.CreatedAt, &r.StartedAt, &r.FinishedAt, &r.CostUSD, &r.OutcomeJSON, &r.AutomationID,
 	)
 	return r, err
 }
