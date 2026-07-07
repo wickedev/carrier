@@ -112,6 +112,18 @@ func (a *API) resolveOrg(ctx context.Context, accountID, orgIDOrSlug string) (*o
 	return o, role, nil
 }
 
+// orgByID loads an org row by id WITHOUT a membership gate (authz.ts orgById)
+// — for callers whose membership was already established through the project.
+func (a *API) orgByID(ctx context.Context, id string) (*orgRow, error) {
+	row := a.db.QueryRowContext(ctx, a.db.Rebind(
+		`SELECT `+orgColumns+` FROM org WHERE id = ? LIMIT 1`), id)
+	o, err := scanOrg(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return o, err
+}
+
 const projectColumns = `id, org_id, slug, name, archived, base_path, repo_bound, repo_full_name, repo_default_branch, installation_id, created_at`
 
 func scanProject(scan func(dest ...any) error) (*projectRow, error) {

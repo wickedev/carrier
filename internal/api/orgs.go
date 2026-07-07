@@ -1,10 +1,13 @@
 package api
 
-// Org routes, ported from the BFF (web/apps/bff/src/routes/orgs.ts).
-// Phase U3 scope: list-my-orgs, org detail, member list. Org member
-// management, usage rollups, settings, and plugins land with U4.
+// Org routes, ported from the BFF (web/apps/bff/src/routes/orgs.ts):
+// list-my-orgs, org detail, member list (U3), member add/remove (U6a).
 
-import "net/http"
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+)
 
 // memberDTO is the BFF's org-member shape (orgs.ts:20-26).
 type memberDTO struct {
@@ -91,4 +94,108 @@ func (a *API) handleOrgMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, members)
+}
+
+// handleAddMember is POST /api/orgs/{org}/members (orgs.ts:92-148):
+// invite/add by GitHub login, owner/admin only, role upserted (no duplicate
+// membership rows) — 201 on a fresh membership, 200 on a role update.
+func (a *API) handleAddMember(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	org, role, err := a.resolveOrg(ctx, acct.ID, r.PathValue("org"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "org lookup failed")
+		return
+	}
+	if org == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	// AddMemberSchema (orgs.ts:28-31): non-empty login + a valid role.
+	var body struct {
+		Login string `json:"login"`
+		Role  string `json:"role"`
+	}
+	if err := readJSON(r, &body); err != nil || body.Login == "" ||
+		(body.Role != "owner" && body.Role != "admin" && body.Role != "member") {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+
+	// Resolve the target account by GitHub login (orgs.ts:101-107).
+	var target memberDTO
+	err = a.db.QueryRowContext(ctx, a.db.Rebind(
+		`SELECT id, login, name, avatar_url FROM account WHERE login = ? LIMIT 1`),
+		body.Login,
+	).Scan(&target.AccountID, &target.Login, &target.Name, &target.AvatarURL)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(w, http.StatusNotFound, "account_not_found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "account lookup failed")
+		return
+	}
+	target.Role = body.Role
+
+	// Upsert the membership row (orgs.ts:109-136).
+	existing, err := a.membershipRole(ctx, target.AccountID, org.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "membership lookup failed")
+		return
+	}
+	if existing != "" {
+		if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+			`UPDATE membership SET role = ? WHERE org_id = ? AND account_id = ?`),
+			body.Role, org.ID, target.AccountID); err != nil {
+			writeError(w, http.StatusInternalServerError, "membership update failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, target)
+		return
+	}
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`INSERT INTO membership (account_id, org_id, role) VALUES (?, ?, ?)`),
+		target.AccountID, org.ID, body.Role); err != nil {
+		writeError(w, http.StatusInternalServerError, "membership insert failed")
+		return
+	}
+	writeJSON(w, http.StatusCreated, target)
+}
+
+// handleRemoveMember is DELETE /api/orgs/{org}/members/{accountId}
+// (orgs.ts:151-172): owner/admin only; the org owner can never be removed
+// (would orphan the org).
+func (a *API) handleRemoveMember(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	org, role, err := a.resolveOrg(ctx, acct.ID, r.PathValue("org"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "org lookup failed")
+		return
+	}
+	if org == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	targetID := r.PathValue("accountId")
+	if targetID == org.OwnerAccountID {
+		writeError(w, http.StatusConflict, "cannot_remove_owner")
+		return
+	}
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`DELETE FROM membership WHERE org_id = ? AND account_id = ?`),
+		org.ID, targetID); err != nil {
+		writeError(w, http.StatusInternalServerError, "membership delete failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

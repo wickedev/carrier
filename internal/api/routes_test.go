@@ -26,6 +26,16 @@ import (
 type submittedInput struct {
 	Sid, Text string
 	Steer     bool
+	Turn      server.TurnOptions
+}
+
+type approvalCall struct {
+	Sid, ReqID string
+	Allow      bool
+}
+
+type answerCall struct {
+	Sid, ReqID, Answer string
 }
 
 // fakeRuntime records calls. Open mints "rt-sid-N" for creates and adopts the
@@ -33,17 +43,24 @@ type submittedInput struct {
 // next SubmitInput for a sid return ErrUnknownSession — the "runtime
 // restarted and forgot the session" condition that triggers resume-on-demand.
 type fakeRuntime struct {
-	mu       sync.Mutex
-	opens    []server.SessionOptions
-	tenants  []string
-	inputs   []submittedInput
-	failNext map[string]bool
+	mu         sync.Mutex
+	opens      []server.SessionOptions
+	tenants    []string
+	inputs     []submittedInput
+	interrupts []string
+	approvals  []approvalCall
+	answers    []answerCall
+	failNext   map[string]bool
+	// liveReqs marks reqIds with a pending approval/question; resolving any
+	// other id returns server.ErrUnknownRequest. A sid absent from liveHITL
+	// returns server.ErrUnknownSession.
+	liveHITL map[string]map[string]bool
 	onEnd    func(sid string)
 	n        int
 }
 
 func newFakeRuntime() *fakeRuntime {
-	return &fakeRuntime{failNext: make(map[string]bool)}
+	return &fakeRuntime{failNext: make(map[string]bool), liveHITL: make(map[string]map[string]bool)}
 }
 
 func (f *fakeRuntime) Open(_ context.Context, tenant string, opts server.SessionOptions) (string, error) {
@@ -58,15 +75,64 @@ func (f *fakeRuntime) Open(_ context.Context, tenant string, opts server.Session
 	return fmt.Sprintf("rt-sid-%d", f.n), nil
 }
 
-func (f *fakeRuntime) SubmitInput(_ context.Context, sid, text string, steer bool) error {
+func (f *fakeRuntime) SubmitTurn(_ context.Context, sid, text string, steer bool, turn server.TurnOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failNext[sid] {
 		delete(f.failNext, sid)
 		return server.ErrUnknownSession
 	}
-	f.inputs = append(f.inputs, submittedInput{Sid: sid, Text: text, Steer: steer})
+	f.inputs = append(f.inputs, submittedInput{Sid: sid, Text: text, Steer: steer, Turn: turn})
 	return nil
+}
+
+func (f *fakeRuntime) Interrupt(_ context.Context, sid string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNext[sid] {
+		delete(f.failNext, sid)
+		return server.ErrUnknownSession
+	}
+	f.interrupts = append(f.interrupts, sid)
+	return nil
+}
+
+func (f *fakeRuntime) ResolveApproval(sid, reqID string, allow bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reqs, live := f.liveHITL[sid]
+	if !live {
+		return server.ErrUnknownSession
+	}
+	if !reqs[reqID] {
+		return server.ErrUnknownRequest
+	}
+	f.approvals = append(f.approvals, approvalCall{Sid: sid, ReqID: reqID, Allow: allow})
+	return nil
+}
+
+func (f *fakeRuntime) AnswerQuestion(sid, reqID, answer string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reqs, live := f.liveHITL[sid]
+	if !live {
+		return server.ErrUnknownSession
+	}
+	if !reqs[reqID] {
+		return server.ErrUnknownRequest
+	}
+	f.answers = append(f.answers, answerCall{Sid: sid, ReqID: reqID, Answer: answer})
+	return nil
+}
+
+// pendHITL marks a reqId pending for sid, so Resolve/Answer succeed once.
+func (f *fakeRuntime) pendHITL(sid, reqID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.liveHITL[sid] == nil {
+		f.liveHITL[sid] = make(map[string]bool)
+	}
+	f.liveHITL[sid][reqID] = true
 }
 
 func (f *fakeRuntime) ServeSessionEvents(w http.ResponseWriter, _ *http.Request, sid string) {

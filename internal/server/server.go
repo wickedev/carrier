@@ -60,6 +60,11 @@ var (
 	ErrNoOwner = errors.New("session has no recorded owner")
 	// ErrLaunchFailed: the Tower refused the Flight (capacity/shutdown) — HTTP 503.
 	ErrLaunchFailed = errors.New("launch failed")
+	// ErrUnknownRequest: no pending approval/question matches the request id —
+	// HTTP 404. The /v1 handlers keep their historical per-route messages; the
+	// sentinel exists so in-process callers can distinguish "session gone" from
+	// "request id gone" with errors.Is.
+	ErrUnknownRequest = errors.New("no pending request for that id")
 )
 
 // SessionOptions is the per-session configuration parsed from the POST
@@ -571,18 +576,10 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	delivery := sq.Queue
-	if req.Steer {
-		delivery = sq.Steer
-	}
-	in := sq.Input{
-		Msg:      agent.Message{Role: agent.RoleUser, Text: req.Text},
-		Delivery: delivery,
-		Model:    req.Model,
-		Effort:   req.Effort,
-		PlanMode: req.PlanMode,
-	}
-	if err := s.submit(r.Context(), sid, in); err != nil {
+	err := s.SubmitTurn(r.Context(), sid, req.Text, req.Steer, TurnOptions{
+		Model: req.Model, Effort: req.Effort, PlanMode: req.PlanMode,
+	})
+	if err != nil {
 		if errors.Is(err, ErrUnknownSession) {
 			writeError(w, http.StatusNotFound, "session not found")
 			return
@@ -593,11 +590,24 @@ func (s *Server) handleInput(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-// SubmitInput submits one user message to the session's live Flight (Steer when
-// steer is true, otherwise Queue), without any HTTP auth — exported so the /api
-// control plane can deliver input in-process after doing its own ACL. It
-// returns [ErrUnknownSession] when the session has no live Flight.
-func (s *Server) SubmitInput(ctx context.Context, sid, text string, steer bool) error {
+// TurnOptions carries the OPTIONAL per-turn overrides of the session-default
+// model params riding on one input — the same trio the /v1 inputRequest
+// carries (Model empty = session default; Effort/PlanMode nil = session
+// default, non-nil = explicit override, including the empty-effort "adaptive"
+// override).
+type TurnOptions struct {
+	Model    string
+	Effort   *string
+	PlanMode *bool
+}
+
+// SubmitTurn submits one user message with optional per-turn overrides to the
+// session's live Flight (Steer when steer is true, otherwise Queue), without
+// any HTTP auth — the transport-agnostic core of POST /v1/sessions/{id}/input,
+// exported so the /api control plane can deliver input (with the same override
+// semantics) in-process after doing its own ACL. It returns
+// [ErrUnknownSession] when the session has no live Flight.
+func (s *Server) SubmitTurn(ctx context.Context, sid, text string, steer bool, turn TurnOptions) error {
 	delivery := sq.Queue
 	if steer {
 		delivery = sq.Steer
@@ -605,7 +615,16 @@ func (s *Server) SubmitInput(ctx context.Context, sid, text string, steer bool) 
 	return s.submit(ctx, sid, sq.Input{
 		Msg:      agent.Message{Role: agent.RoleUser, Text: text},
 		Delivery: delivery,
+		Model:    turn.Model,
+		Effort:   turn.Effort,
+		PlanMode: turn.PlanMode,
 	})
+}
+
+// SubmitInput is [Server.SubmitTurn] without overrides, kept for callers that
+// deliver plain input.
+func (s *Server) SubmitInput(ctx context.Context, sid, text string, steer bool) error {
+	return s.SubmitTurn(ctx, sid, text, steer, TurnOptions{})
 }
 
 // submit is the transport-agnostic input core shared by handleInput and
@@ -621,23 +640,37 @@ func (s *Server) submit(ctx context.Context, sid string, in sq.Input) error {
 	return nil
 }
 
-// handleInterrupt steers the session's active turn to a stop (Req 7 interrupt).
+// handleInterrupt steers the session's active turn to a stop (Req 7 interrupt),
+// delegating to [Server.Interrupt] and keeping the historical /v1 responses.
 func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 	sid := r.PathValue("id")
 	if _, ok := s.authorize(w, r, sid); !ok {
 		return
 	}
-	f, ok := s.tower.Get(sid)
-	if !ok {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
-	}
-	in := sq.Input{Msg: agent.Message{Role: agent.RoleUser, Text: "(interrupted)"}, Delivery: sq.Steer}
-	if err := f.Queues().Submit(r.Context(), in); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "interrupt failed: "+err.Error())
+	if err := s.Interrupt(r.Context(), sid); err != nil {
+		if errors.Is(err, ErrUnknownSession) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// Interrupt steers the session's active turn to a stop, without any HTTP auth —
+// exported so the /api control plane can interrupt in-process after doing its
+// own ACL. It returns [ErrUnknownSession] when the session has no live Flight.
+func (s *Server) Interrupt(ctx context.Context, sid string) error {
+	f, ok := s.tower.Get(sid)
+	if !ok {
+		return ErrUnknownSession
+	}
+	in := sq.Input{Msg: agent.Message{Role: agent.RoleUser, Text: "(interrupted)"}, Delivery: sq.Steer}
+	if err := f.Queues().Submit(ctx, in); err != nil {
+		return fmt.Errorf("interrupt failed: %w", err)
+	}
+	return nil
 }
 
 // approvalRequest is the body of POST /v1/sessions/{id}/approvals/{reqId}.
@@ -658,18 +691,34 @@ func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
-	s.mu.RLock()
-	approver := s.approvers[sid]
-	s.mu.RUnlock()
-	if approver == nil {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
-	}
-	if !approver.Resolve(reqID, body.Allow) {
+	if err := s.ResolveApproval(sid, reqID, body.Allow); err != nil {
+		if errors.Is(err, ErrUnknownSession) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
 		writeError(w, http.StatusNotFound, "no pending approval for that request id")
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// ResolveApproval delivers a human approve/deny decision to the blocked
+// Ask-effect tool, correlated by request ID, without any HTTP auth — exported
+// so the /api control plane can resolve approvals in-process after doing its
+// own ACL. It returns [ErrUnknownSession] when the session has no live Flight
+// (no approver registry) and [ErrUnknownRequest] when no pending approval
+// matches reqID.
+func (s *Server) ResolveApproval(sid, reqID string, allow bool) error {
+	s.mu.RLock()
+	approver := s.approvers[sid]
+	s.mu.RUnlock()
+	if approver == nil {
+		return ErrUnknownSession
+	}
+	if !approver.Resolve(reqID, allow) {
+		return ErrUnknownRequest
+	}
+	return nil
 }
 
 // answerRequest is the body of POST /v1/sessions/{id}/questions/{reqId}.
@@ -690,18 +739,33 @@ func (s *Server) handleAnswer(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
-	s.mu.RLock()
-	asker := s.askers[sid]
-	s.mu.RUnlock()
-	if asker == nil {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
-	}
-	if !asker.Resolve(reqID, body.Answer) {
+	if err := s.AnswerQuestion(sid, reqID, body.Answer); err != nil {
+		if errors.Is(err, ErrUnknownSession) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
 		writeError(w, http.StatusNotFound, "no pending question for that request id")
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// AnswerQuestion delivers the user's answer to a blocked ask_user tool,
+// correlated by request ID, without any HTTP auth — exported so the /api
+// control plane can answer questions in-process after doing its own ACL. It
+// returns [ErrUnknownSession] when the session has no live Flight (no asker
+// registry) and [ErrUnknownRequest] when no pending question matches reqID.
+func (s *Server) AnswerQuestion(sid, reqID, answer string) error {
+	s.mu.RLock()
+	asker := s.askers[sid]
+	s.mu.RUnlock()
+	if asker == nil {
+		return ErrUnknownSession
+	}
+	if !asker.Resolve(reqID, answer) {
+		return ErrUnknownRequest
+	}
+	return nil
 }
 
 // handleEvents authorizes the caller (bearer token + tenant ownership) and

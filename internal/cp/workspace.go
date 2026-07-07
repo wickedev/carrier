@@ -23,11 +23,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Workspace provisions and forks project working directories under Root.
 type Workspace struct {
 	Root string
+
+	// Per-project promotion lock (workspace.ts:68-69), lazily built — see
+	// lockProject (files.go). Guarded by mu.
+	mu    sync.Mutex
+	locks map[string]*sync.Mutex
 }
 
 // projectDir is `<root>/projects/<projectId>` (workspace.ts:76-78).

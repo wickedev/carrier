@@ -62,6 +62,12 @@ type Config struct {
 	// Github overrides the OAuth provider (tests inject a stub). Nil → the
 	// real GitHub endpoints via golang.org/x/oauth2.
 	Github GithubProvider
+
+	// GithubApp overrides the GitHub App provider (installations, repos,
+	// clone tokens, PRs — tests inject a fake). Nil → the unconfigured
+	// provider, which mirrors the BFF's missing-GITHUB_APP behavior (see
+	// githubapp.go).
+	GithubApp GithubApp
 }
 
 // devConfigSecretKey is the BFF's fixed dev-only fallback for
@@ -85,10 +91,11 @@ func ConfigFromEnv() Config {
 
 // API is the browser-facing control-plane handler set.
 type API struct {
-	db     *cp.DB
-	cfg    Config
-	secret []byte
-	github GithubProvider
+	db        *cp.DB
+	cfg       Config
+	secret    []byte
+	github    GithubProvider
+	githubApp GithubApp
 
 	// crypto encrypts secret config env values at rest (plan 02 Phase U4);
 	// artifacts is the content-addressed plugin WASM store; usageIdx (optional,
@@ -126,6 +133,12 @@ func New(db *cp.DB, cfg Config) *API {
 	if gh == nil {
 		gh = NewGithubOAuth(cfg.GithubClientID, cfg.GithubClientSecret)
 	}
+	app := cfg.GithubApp
+	if app == nil {
+		// No live App implementation is ported yet; the unconfigured provider
+		// reproduces the BFF's missing-GITHUB_APP behavior (githubapp.go).
+		app = unconfiguredGithubApp{}
+	}
 	configSecret := cfg.ConfigSecretKey
 	if configSecret == "" {
 		// The BFF's dev default (config.ts:54-57): boots without env, but
@@ -134,7 +147,7 @@ func New(db *cp.DB, cfg Config) *API {
 		fmt.Fprintln(os.Stderr, "carrier: CONFIG_SECRET_KEY not set; using the fixed dev default — set it for production deployments")
 	}
 	return &API{
-		db: db, cfg: cfg, secret: secret, github: gh,
+		db: db, cfg: cfg, secret: secret, github: gh, githubApp: app,
 		crypto:    newConfigCrypto(configSecret),
 		artifacts: &artifactStore{root: cfg.PluginArtifactsRoot},
 	}
@@ -158,21 +171,41 @@ func (a *API) Handler() http.Handler {
 	}
 	authed("GET /api/me", a.handleMe)
 
-	// Orgs (routes/orgs.ts; member management/usage/settings are U4).
+	// Orgs (routes/orgs.ts), incl. member management (U6a).
 	authed("GET /api/orgs", a.handleListOrgs)
 	authed("GET /api/orgs/{org}", a.handleGetOrg)
 	authed("GET /api/orgs/{org}/members", a.handleOrgMembers)
+	authed("POST /api/orgs/{org}/members", a.handleAddMember)
+	authed("DELETE /api/orgs/{org}/members/{accountId}", a.handleRemoveMember)
 
-	// Projects (routes/projects.ts; archive/bind/permissions are U4+).
+	// GitHub App installations, scoped to the caller's org (routes/github.ts;
+	// U6a — empty until a live App provider is configured, see githubapp.go).
+	authed("GET /api/github/orgs/{org}/installations", a.handleOrgInstallations)
+
+	// Projects (routes/projects.ts), incl. archive + repo bind/unbind (U6a).
 	authed("GET /api/orgs/{org}/projects", a.handleListProjects)
 	authed("POST /api/orgs/{org}/projects", a.handleCreateProject)
 	authed("GET /api/projects/{id}", a.handleGetProject)
+	authed("POST /api/projects/{id}/archive", a.handleArchiveProject)
+	authed("POST /api/projects/{id}/bind", a.handleBindRepo)
+	authed("DELETE /api/projects/{id}/bind", a.handleUnbindRepo)
 
 	// Sessions (routes/projects.ts sessions + routes/sessions.ts, unified
-	// onto the in-process runtime) and runs (plan 02 U3 step 4).
+	// onto the in-process runtime) and runs (plan 02 U3 step 4). U6a adds
+	// detail, model-params, the working-copy read routes, interrupt, the HITL
+	// resolution routes, and promote.
 	authed("GET /api/projects/{id}/sessions", a.handleListSessions)
 	authed("POST /api/projects/{id}/sessions", a.handleCreateSession)
+	authed("GET /api/sessions/{id}", a.handleGetSession)
+	authed("GET /api/sessions/{id}/model-params", a.handleSessionModelParams)
+	authed("GET /api/sessions/{id}/tree", a.handleSessionTree)
+	authed("GET /api/sessions/{id}/file", a.handleSessionFile)
+	authed("GET /api/sessions/{id}/diff", a.handleSessionDiff)
 	authed("POST /api/sessions/{id}/input", a.handleSessionInput)
+	authed("POST /api/sessions/{id}/interrupt", a.handleSessionInterrupt)
+	authed("POST /api/sessions/{id}/approvals/{reqId}", a.handleSessionApproval)
+	authed("POST /api/sessions/{id}/questions/{reqId}", a.handleSessionQuestion)
+	authed("POST /api/sessions/{id}/promote", a.handleSessionPromote)
 	authed("GET /api/sessions/{id}/events", a.handleSessionEvents)
 	authed("GET /api/projects/{id}/runs", a.handleListRuns)
 	authed("GET /api/runs/{id}", a.handleGetRun)

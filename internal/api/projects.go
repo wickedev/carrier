@@ -170,6 +170,170 @@ func (a *API) handleGetProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toProjectDTO(p))
 }
 
+// handleArchiveProject is POST /api/projects/{id}/archive
+// (projects.ts:218-230): manager only; answers the updated project DTO.
+func (a *API) handleArchiveProject(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	p, role, err := a.resolveProject(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`UPDATE project SET archived = 1 WHERE id = ?`), p.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "project update failed")
+		return
+	}
+	p.Archived = true
+	writeJSON(w, http.StatusOK, toProjectDTO(p))
+}
+
+// handleBindRepo is POST /api/projects/{id}/bind (projects.ts:233-283):
+// manager only. SECURITY: the installation + repo must belong to THIS
+// project's org — confirmed against GitHub (the App seam), never trusted from
+// the request — so a project can't be bound to another tenant's installation.
+// With the App unconfigured, every bind answers 403 installation_not_owned,
+// the same as the BFF without GITHUB_APP creds.
+func (a *API) handleBindRepo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	p, role, err := a.resolveProject(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	// BindRepoSchema (contract index.ts:99-103).
+	var body struct {
+		InstallationID *int64 `json:"installationId"`
+		RepoFullName   string `json:"repoFullName"`
+		DefaultBranch  string `json:"defaultBranch"`
+	}
+	if err := readJSON(r, &body); err != nil || body.InstallationID == nil || body.RepoFullName == "" {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+
+	org, err := a.orgByID(ctx, p.OrgID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "org lookup failed")
+		return
+	}
+	if org == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	owned, err := a.orgInstallations(ctx, org)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "installation lookup failed")
+		return
+	}
+	var inst *GithubInstallationRef
+	for i := range owned {
+		if owned[i].InstallationID == *body.InstallationID {
+			inst = &owned[i]
+			break
+		}
+	}
+	if inst == nil {
+		writeError(w, http.StatusForbidden, "installation_not_owned")
+		return
+	}
+	repos, err := a.githubApp.ListInstallationRepos(ctx, inst.InstallationID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "installation lookup failed")
+		return
+	}
+	accessible := false
+	for _, rr := range repos {
+		if rr.FullName == body.RepoFullName {
+			accessible = true
+			break
+		}
+	}
+	if !accessible {
+		writeError(w, http.StatusForbidden, "repo_not_accessible")
+		return
+	}
+
+	defaultBranch := body.DefaultBranch
+	if defaultBranch == "" {
+		defaultBranch = "main" // projects.ts:256
+	}
+	// Re-provision the base as a clone of the bound repo (projects.ts:257-265;
+	// idempotent: an already-provisioned base is kept, as in workspace.ts:88).
+	if a.ws == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable")
+		return
+	}
+	cloneURL, err := a.githubApp.CloneInfo(ctx, inst.InstallationID, body.RepoFullName)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "clone info failed: "+err.Error())
+		return
+	}
+	if _, err := a.ws.ProvisionBase(ctx, p.ID, cloneURL, defaultBranch); err != nil {
+		writeError(w, http.StatusInternalServerError, "workspace provisioning failed")
+		return
+	}
+
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`UPDATE project SET repo_bound = 1, repo_full_name = ?, repo_default_branch = ?, installation_id = ? WHERE id = ?`),
+		body.RepoFullName, defaultBranch, *body.InstallationID, p.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "project update failed")
+		return
+	}
+	p.RepoBound = true
+	p.RepoFullName = &body.RepoFullName
+	p.RepoDefaultBranch = &defaultBranch
+	p.InstallationID = body.InstallationID
+	writeJSON(w, http.StatusOK, toProjectDTO(p))
+}
+
+// handleUnbindRepo is DELETE /api/projects/{id}/bind (projects.ts:285-307):
+// manager only; clears the binding columns.
+func (a *API) handleUnbindRepo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	p, role, err := a.resolveProject(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "project lookup failed")
+		return
+	}
+	if p == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if !isManager(role) {
+		writeError(w, http.StatusForbidden, "forbidden")
+		return
+	}
+	if _, err := a.db.ExecContext(ctx, a.db.Rebind(
+		`UPDATE project SET repo_bound = 0, repo_full_name = NULL, repo_default_branch = NULL, installation_id = NULL WHERE id = ?`),
+		p.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "project update failed")
+		return
+	}
+	p.RepoBound = false
+	p.RepoFullName, p.RepoDefaultBranch, p.InstallationID = nil, nil, nil
+	writeJSON(w, http.StatusOK, toProjectDTO(p))
+}
+
 // ── permission rules (projects.ts:400-455) — ported in U4 because config
 // assembly attaches them to every session (assembly.go). GET requires
 // membership; POST/DELETE require a manager. ──────────────────────────────────

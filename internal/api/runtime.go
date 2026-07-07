@@ -14,12 +14,16 @@ import (
 )
 
 // Runtime is what the control-plane routes need from the session runtime:
-// open (create or resume) a session, deliver input, stream events, and get
-// notified when a session's Flight ends. It is exactly the exported
-// in-process surface of internal/server (plan 02 Phase U3).
+// open (create or resume) a session, deliver input (with optional per-turn
+// overrides), interrupt, resolve HITL approvals/questions, stream events, and
+// get notified when a session's Flight ends. It is exactly the exported
+// in-process surface of internal/server (plan 02 Phase U3 + U6a).
 type Runtime interface {
 	Open(ctx context.Context, tenant string, opts server.SessionOptions) (string, error)
-	SubmitInput(ctx context.Context, sid, text string, steer bool) error
+	SubmitTurn(ctx context.Context, sid, text string, steer bool, turn server.TurnOptions) error
+	Interrupt(ctx context.Context, sid string) error
+	ResolveApproval(sid, reqID string, allow bool) error
+	AnswerQuestion(sid, reqID, answer string) error
 	ServeSessionEvents(w http.ResponseWriter, r *http.Request, sid string)
 	SetOnSessionEnd(func(sid string))
 }

@@ -230,6 +230,13 @@ func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Text  string `json:"text"`
 		Steer bool   `json:"steer"`
+		// Optional per-turn overrides of the session-default model params
+		// (SendInputSchema, contract index.ts:192-200): absent = session
+		// default; effort "" is the explicit adaptive override, so presence
+		// matters — hence the pointers, mirroring /v1's inputRequest.
+		Model    string  `json:"model"`
+		Effort   *string `json:"effort"`
+		PlanMode *bool   `json:"planMode"`
 	}
 	// SendInputSchema requires non-empty text (contract index.ts:192-194).
 	if err := readJSON(r, &body); err != nil || body.Text == "" {
@@ -240,8 +247,9 @@ func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable")
 		return
 	}
+	turn := server.TurnOptions{Model: body.Model, Effort: body.Effort, PlanMode: body.PlanMode}
 
-	err = a.rt.SubmitInput(ctx, sess.ID, body.Text, body.Steer)
+	err = a.rt.SubmitTurn(ctx, sess.ID, body.Text, body.Steer, turn)
 	if errors.Is(err, server.ErrUnknownSession) {
 		// The runtime has no live Flight for this sid (process restarted, or
 		// the Flight ended). Resume-on-demand over the same working copy,
@@ -253,7 +261,7 @@ func (a *API) handleSessionInput(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "carrier_unavailable")
 			return
 		}
-		err = a.rt.SubmitInput(ctx, sess.ID, body.Text, body.Steer)
+		err = a.rt.SubmitTurn(ctx, sess.ID, body.Text, body.Steer, turn)
 	}
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "input failed: "+err.Error())
@@ -305,6 +313,214 @@ func (a *API) resumeSession(ctx context.Context, sess *sessionRow, proj *project
 		return nil, nil
 	})
 	return err
+}
+
+// workingCopyDTO is the contract WorkingCopyStateSchema shape.
+type workingCopyDTO struct {
+	Branch *string `json:"branch"`
+	Dirty  bool    `json:"dirty"`
+	Ahead  int     `json:"ahead"`
+	Behind int     `json:"behind"`
+}
+
+// sessionDetailDTO is the full contract SessionSchema: the list DTO plus the
+// nullable workingCopy state (sessions.ts:44-52 + projects.ts:61-75).
+type sessionDetailDTO struct {
+	sessionDTO
+	WorkingCopy *workingCopyDTO `json:"workingCopy"`
+}
+
+// handleGetSession is GET /api/sessions/{id} (sessions.ts:44-52): the session
+// row plus its git working-copy state, null when the working copy can't be
+// read (the BFF's `.catch(() => null)`).
+func (a *API) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	sess, _, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "session lookup failed")
+		return
+	}
+	if sess == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	writeJSON(w, http.StatusOK, sessionDetailDTO{
+		sessionDTO:  toSessionDTO(sess),
+		WorkingCopy: a.workingCopy(ctx, sess),
+	})
+}
+
+// workingCopy loads a session's working-copy state, nil on any failure
+// (sessions.ts:48-50).
+func (a *API) workingCopy(ctx context.Context, sess *sessionRow) *workingCopyDTO {
+	if a.ws == nil {
+		return nil
+	}
+	branch := ""
+	if sess.WorkingBranch != nil {
+		branch = *sess.WorkingBranch
+	}
+	st, err := a.ws.State(ctx, sess.WorkingCopyPath, branch)
+	if err != nil {
+		return nil
+	}
+	dto := &workingCopyDTO{Dirty: st.Dirty, Ahead: st.Ahead, Behind: st.Behind}
+	if st.Branch != "" {
+		b := st.Branch
+		dto.Branch = &b
+	}
+	return dto
+}
+
+// runtimeDefaultModel mirrors the runtime's built-in model
+// (internal/engine/anthropic.go defaultAnthropicModel, unexported there) so
+// the composer shows a real model when none is configured at any scope — the
+// BFF kept the same mirror constant (sessions.ts:30-32).
+const runtimeDefaultModel = "claude-opus-4-8"
+
+// handleSessionModelParams is GET /api/sessions/{id}/model-params
+// (sessions.ts:58-70): the EFFECTIVE model params the runtime uses by
+// default, resolved the same way session creation does (org⊕project⊕plugins);
+// planMode is the session's own persisted value.
+func (a *API) handleSessionModelParams(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	sess, proj, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "session lookup failed")
+		return
+	}
+	if sess == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	opts, _, err := a.assembleSessionOptions(ctx, proj)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "config assembly failed")
+		return
+	}
+	model := opts.Model
+	if model == "" {
+		model = runtimeDefaultModel
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"model": model, "effort": opts.Effort, "planMode": sess.PlanMode,
+	})
+}
+
+// handleSessionInterrupt is POST /api/sessions/{id}/interrupt
+// (sessions.ts:156-164): steer the active turn to a stop. A session with no
+// live Flight is a no-op success — the BFF skipped the runtime call when the
+// row had no carrier id and still answered ok (sessions.ts:160-163).
+func (a *API) handleSessionInterrupt(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	sess, _, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "session lookup failed")
+		return
+	}
+	if sess == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	if a.rt == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable")
+		return
+	}
+	if err := a.rt.Interrupt(ctx, sess.ID); err != nil && !errors.Is(err, server.ErrUnknownSession) {
+		writeError(w, http.StatusServiceUnavailable, "interrupt failed: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleSessionApproval is POST /api/sessions/{id}/approvals/{reqId}
+// (sessions.ts:283-302): deliver the human approve/deny decision, correlated
+// by reqId. A dead Flight maps onto the BFF's 409 no_carrier_session; an
+// unknown reqId is 404 (the BFF let the runtime's 404 escape as a 5xx — the
+// unified server can do better without changing what the UI relies on).
+func (a *API) handleSessionApproval(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	sess, _, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "session lookup failed")
+		return
+	}
+	if sess == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	// ApprovalDecisionSchema requires a boolean `allow` (index.ts:201).
+	var body struct {
+		Allow *bool `json:"allow"`
+	}
+	if err := readJSON(r, &body); err != nil || body.Allow == nil {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	if a.rt == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable")
+		return
+	}
+	reqID := r.PathValue("reqId")
+	switch err := a.rt.ResolveApproval(sess.ID, reqID, *body.Allow); {
+	case errors.Is(err, server.ErrUnknownSession):
+		writeError(w, http.StatusConflict, "no_carrier_session")
+		return
+	case errors.Is(err, server.ErrUnknownRequest):
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "approval failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reqId": reqID, "allow": *body.Allow})
+}
+
+// handleSessionQuestion is POST /api/sessions/{id}/questions/{reqId}
+// (sessions.ts:305-324): deliver the user's ask_user answer, correlated by
+// reqId. Error mapping mirrors handleSessionApproval.
+func (a *API) handleSessionQuestion(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	acct := AccountFrom(ctx)
+	sess, _, _, err := a.resolveSession(ctx, acct.ID, r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "session lookup failed")
+		return
+	}
+	if sess == nil {
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	}
+	// AnswerDecisionSchema requires a string `answer` (index.ts:203); "" is a
+	// valid answer, so presence is what's validated.
+	var body struct {
+		Answer *string `json:"answer"`
+	}
+	if err := readJSON(r, &body); err != nil || body.Answer == nil {
+		writeError(w, http.StatusBadRequest, "invalid_body")
+		return
+	}
+	if a.rt == nil {
+		writeError(w, http.StatusServiceUnavailable, "runtime_unavailable")
+		return
+	}
+	reqID := r.PathValue("reqId")
+	switch err := a.rt.AnswerQuestion(sess.ID, reqID, *body.Answer); {
+	case errors.Is(err, server.ErrUnknownSession):
+		writeError(w, http.StatusConflict, "no_carrier_session")
+		return
+	case errors.Is(err, server.ErrUnknownRequest):
+		writeError(w, http.StatusNotFound, "not_found")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "answer failed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reqId": reqID})
 }
 
 // handleSessionEvents is GET /api/sessions/{id}/events: cookie auth + ACL
