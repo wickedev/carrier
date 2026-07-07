@@ -51,6 +51,10 @@ type fakeRuntime struct {
 	approvals  []approvalCall
 	answers    []answerCall
 	failNext   map[string]bool
+	// failSubmitAll makes every SubmitTurn fail regardless of sid — for run
+	// paths that mint the sid internally (automation/cron), where the caller
+	// can't pre-seed failNext.
+	failSubmitAll bool
 	// liveReqs marks reqIds with a pending approval/question; resolving any
 	// other id returns server.ErrUnknownRequest. A sid absent from liveHITL
 	// returns server.ErrUnknownSession.
@@ -78,6 +82,9 @@ func (f *fakeRuntime) Open(_ context.Context, tenant string, opts server.Session
 func (f *fakeRuntime) SubmitTurn(_ context.Context, sid, text string, steer bool, turn server.TurnOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failSubmitAll {
+		return server.ErrUnknownSession
+	}
 	if f.failNext[sid] {
 		delete(f.failNext, sid)
 		return server.ErrUnknownSession
@@ -174,6 +181,12 @@ func (f *fakeRuntime) openCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.opens)
+}
+
+func (f *fakeRuntime) interruptSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.interrupts...)
 }
 
 // ── harness ──────────────────────────────────────────────────────────────────

@@ -165,6 +165,56 @@ func TestRouteDeliveryCreatesRun(t *testing.T) {
 	}
 }
 
+// A failed first-turn submit must not masquerade as a delivered automation:
+// the run is marked failed (so onSessionEnd can't finalize it succeeded) and
+// the delivery still records a terminal run:<id> outcome so restart recovery
+// never forks a duplicate. Regression for the swallowed-SubmitTurn bug.
+func TestRouteDeliverySubmitFailureMarksRunFailed(t *testing.T) {
+	a, ts, fake, _ := newControlPlane(t)
+	cookie, orgID := loginDev(t, ts)
+	ctx := t.Context()
+
+	_, b := request(t, ts, "POST", "/api/orgs/"+orgID+"/projects", cookie, `{"name":"Web"}`)
+	proj := decode[projectDTO](t, b)
+	src := seedWebhookSource(t, a, orgID, proj.ID)
+	seedAutomation(t, a, orgID, proj.ID, "agent-fix", "auto")
+	delID := seedDelivery(t, a, src, "gh-delivery-fail", labeledPayload)
+
+	fake.failSubmitAll = true
+	a.routeDelivery(ctx, delID)
+
+	runs, err := a.db.ListRuns(ctx, proj.ID, "")
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs = %d err=%v, want 1", len(runs), err)
+	}
+	r := runs[0]
+	if r.Status != cp.RunFailed {
+		t.Errorf("run status = %q, want failed (submit failed → run must not look done)", r.Status)
+	}
+	if len(fake.interruptSnapshot()) == 0 {
+		t.Error("session was not interrupted after submit failure")
+	}
+
+	// Delivery is terminal (run:<id>), not NULL — restart recovery must not
+	// re-process and fork a second run.
+	dl, ok, err := a.loadDelivery(ctx, delID)
+	if err != nil || !ok {
+		t.Fatalf("load delivery: ok=%v err=%v", ok, err)
+	}
+	if dl.Outcome == nil || *dl.Outcome != "run:"+r.ID {
+		t.Errorf("outcome = %v, want run:%s (terminal, no retry)", dl.Outcome, r.ID)
+	}
+
+	// onSessionEnd must NOT resurrect a failed run as succeeded.
+	if r.SessionID != nil {
+		fake.endSession(t, *r.SessionID)
+		after, _, _ := a.db.GetRun(ctx, r.ID)
+		if after.Status != cp.RunFailed {
+			t.Errorf("run after session end = %q, want still failed", after.Status)
+		}
+	}
+}
+
 // ── dedup ─────────────────────────────────────────────────────────────────────
 
 func TestRouteDeliveryDedup(t *testing.T) {
