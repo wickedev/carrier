@@ -161,9 +161,10 @@ func New(db *cp.DB, cfg Config) *API {
 		artifacts:    &artifactStore{root: cfg.PluginArtifactsRoot},
 		webhookQueue: make(chan string, 1024),
 	}
-	// Default the webhook delivery seam to the Phase 2 stub (Phase 3 replaces
-	// its body; tests override the field to observe enqueues).
-	a.processDelivery = a.stubProcessDelivery
+	// Wire the webhook delivery seam to the Phase 3 router (routeDelivery in
+	// automations.go): verified delivery → source scope → automation match →
+	// dedup → headless run. Tests override the field to observe enqueues.
+	a.processDelivery = a.routeDelivery
 	return a
 }
 

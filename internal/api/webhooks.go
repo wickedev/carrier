@@ -311,16 +311,10 @@ func (a *API) recoverUnprocessedDeliveries(ctx context.Context) {
 	}
 }
 
-// stubProcessDelivery is the Phase 3 SEAM. Phase 3 replaces this with the real
-// router: dedup (external_id × window), filter evaluation, and headless run
-// creation, ending by calling SetDeliveryOutcome. For now it ONLY logs — it
-// deliberately does NOT set any outcome (terminal or otherwise), because a
-// terminal outcome would remove the delivery from restart recovery before the
-// router that Phase 3 owns has ever seen it. The signature this seam must keep:
+// The Phase 3 router that fills this seam lives in automations.go
+// (routeDelivery): verified delivery → source scope → automation match → dedup →
+// headless run, ending by calling SetDeliveryOutcome. It is held as an
+// overridable struct field (a.processDelivery, defaulted in api.go New) so tests
+// can count invocations / inject a fake. The signature the seam keeps:
 //
 //	func (a *API) processDelivery(ctx context.Context, id string)
-//
-// (held as an overridable struct field so tests can count invocations / inject).
-func (a *API) stubProcessDelivery(_ context.Context, id string) {
-	fmt.Fprintf(os.Stderr, "carrier: webhook: delivery %s queued (Phase 3 router not yet wired; leaving outcome NULL)\n", id)
-}
