@@ -23,7 +23,9 @@ import (
 	"time"
 
 	"github.com/wickedev/carrier/internal/agent"
+	"github.com/wickedev/carrier/internal/api"
 	"github.com/wickedev/carrier/internal/bay"
+	"github.com/wickedev/carrier/internal/cp"
 	"github.com/wickedev/carrier/internal/engine"
 	"github.com/wickedev/carrier/internal/flight"
 	"github.com/wickedev/carrier/internal/memory"
@@ -252,7 +254,33 @@ func serve() error {
 	}
 	srv := server.New(tw, factory, rt.store, map[string]string{token: "default"})
 
-	httpSrv := &http.Server{Addr: addr, Handler: srv.Handler()}
+	// Control-plane store + browser API (plan 02 Phase U2). DATABASE_URL
+	// selects external Postgres; the default is embedded SQLite in the data
+	// dir. API surface rule: /v1/* machine (bearer, unchanged), /api/* browser
+	// (signed cookie).
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dir := dataDir()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create data dir: %w", err)
+		}
+		dbURL = filepath.Join(dir, "carrier.db")
+	}
+	cpdb, err := cp.Open(dbURL)
+	if err != nil {
+		return err
+	}
+	defer cpdb.Close()
+	browser := api.New(cpdb, api.ConfigFromEnv())
+	if err := browser.SeedDevUser(); err != nil {
+		return fmt.Errorf("seed dev user: %w", err)
+	}
+
+	root := http.NewServeMux()
+	root.Handle("/api/", browser.Handler())
+	root.Handle("/", srv.Handler()) // /v1/* and everything else: unchanged
+
+	httpSrv := &http.Server{Addr: addr, Handler: root}
 
 	go func() {
 		<-ctx.Done()
