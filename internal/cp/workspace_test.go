@@ -25,7 +25,7 @@ func TestProvisionBaseUnbound(t *testing.T) {
 	ctx := context.Background()
 	ws := &Workspace{Root: t.TempDir()}
 
-	base, err := ws.ProvisionBase(ctx, "proj-1", "")
+	base, err := ws.ProvisionBase(ctx, "proj-1", "", "")
 	if err != nil {
 		t.Fatalf("ProvisionBase = %v", err)
 	}
@@ -45,7 +45,7 @@ func TestProvisionBaseUnbound(t *testing.T) {
 	}
 
 	// Idempotent: a second provision returns the same path and keeps HEAD.
-	again, err := ws.ProvisionBase(ctx, "proj-1", "")
+	again, err := ws.ProvisionBase(ctx, "proj-1", "", "")
 	if err != nil {
 		t.Fatalf("second ProvisionBase = %v", err)
 	}
@@ -64,7 +64,7 @@ func TestForkUnbound(t *testing.T) {
 	ctx := context.Background()
 	ws := &Workspace{Root: t.TempDir()}
 
-	base, err := ws.ProvisionBase(ctx, "proj-1", "")
+	base, err := ws.ProvisionBase(ctx, "proj-1", "", "")
 	if err != nil {
 		t.Fatalf("ProvisionBase = %v", err)
 	}
@@ -129,7 +129,7 @@ func TestProvisionCloneAndRepoBoundFork(t *testing.T) {
 	gitOut(t, seed, "push", "-q", origin, "main")
 
 	ws := &Workspace{Root: t.TempDir()}
-	base, err := ws.ProvisionBase(ctx, "proj-git", origin)
+	base, err := ws.ProvisionBase(ctx, "proj-git", origin, "main")
 	if err != nil {
 		t.Fatalf("ProvisionBase(clone) = %v", err)
 	}
@@ -174,5 +174,58 @@ func TestProvisionCloneAndRepoBoundFork(t *testing.T) {
 	// existing destination — BFF gitOrThrow semantics, workspace.ts:134).
 	if _, err := ws.Fork(ctx, "proj-git", "sess-9", true); err == nil {
 		t.Fatal("second repo-bound Fork of same session succeeded, want error")
+	}
+}
+
+// The configured default branch must survive provisioning: clones are pinned
+// to it (workspace.ts:96-102) and the network-less fallback inits on it
+// (workspace.ts:103-107) — Codex review caught the original port dropping it.
+func TestProvisionBaseDefaultBranch(t *testing.T) {
+	ctx := context.Background()
+	ws := &Workspace{Root: t.TempDir()}
+
+	// Origin with two branches; "develop" is what the project pins.
+	origin := filepath.Join(t.TempDir(), "origin.git")
+	seed := filepath.Join(t.TempDir(), "seed")
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		if err := gitOrError(ctx, dir, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	if err := os.MkdirAll(origin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(origin, "init", "-q", "--bare", "-b", "main")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(seed, "init", "-q", "-b", "main")
+	mustGit(seed, "commit", "--allow-empty", "-q", "-m", "on-main")
+	mustGit(seed, "checkout", "-q", "-b", "develop")
+	mustGit(seed, "commit", "--allow-empty", "-q", "-m", "on-develop")
+	mustGit(seed, "push", "-q", origin, "main", "develop")
+
+	base, err := ws.ProvisionBase(ctx, "proj-branch", origin, "develop")
+	if err != nil {
+		t.Fatalf("ProvisionBase: %v", err)
+	}
+	out, _, code := runGit(ctx, base, "rev-parse", "--abbrev-ref", "HEAD")
+	if code != 0 || strings.TrimSpace(out) != "develop" {
+		t.Fatalf("cloned HEAD branch = %q (code %d), want develop", strings.TrimSpace(out), code)
+	}
+	msg, _, _ := runGit(ctx, base, "log", "-1", "--format=%s")
+	if strings.TrimSpace(msg) != "on-develop" {
+		t.Fatalf("cloned HEAD commit = %q, want on-develop", strings.TrimSpace(msg))
+	}
+
+	// Clone failure falls back to an empty init ON THE REQUESTED BRANCH.
+	fb, err := ws.ProvisionBase(ctx, "proj-fallback", filepath.Join(t.TempDir(), "no-such-origin"), "develop")
+	if err != nil {
+		t.Fatalf("ProvisionBase(fallback): %v", err)
+	}
+	out, _, code = runGit(ctx, fb, "rev-parse", "--abbrev-ref", "HEAD")
+	if code != 0 || strings.TrimSpace(out) != "develop" {
+		t.Fatalf("fallback branch = %q (code %d), want develop", strings.TrimSpace(out), code)
 	}
 }

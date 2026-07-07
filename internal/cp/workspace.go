@@ -43,12 +43,15 @@ func (w *Workspace) BasePath(projectID string) string {
 // ProvisionBase provisions the canonical Project base and returns its absolute
 // path (workspace.ts:85-112). An empty cloneURL provisions an empty repo via
 // `git init` on branch main (workspace.ts:108-110); otherwise the URL is
-// cloned (workspace.ts:96-102), falling back to an empty init when the clone
-// fails, mirroring the BFF's network-less fallback (workspace.ts:103-107).
+// cloned on the project's configured default branch — `--branch <branch>`,
+// workspace.ts:96-102 — falling back to an empty init ON THAT BRANCH when the
+// clone fails, mirroring the BFF's network-less fallback (workspace.ts:103-107).
+// An empty branch with a cloneURL clones the remote's default branch and falls
+// back to main.
 //
 // Idempotency follows the BFF exactly (workspace.ts:88): if `<base>/.git`
 // already exists the base is returned untouched.
-func (w *Workspace) ProvisionBase(ctx context.Context, projectID, cloneURL string) (string, error) {
+func (w *Workspace) ProvisionBase(ctx context.Context, projectID, cloneURL, branch string) (string, error) {
 	base := w.BasePath(projectID)
 	// mkdir(dirname(base), {recursive:true}) — workspace.ts:87.
 	if err := os.MkdirAll(filepath.Dir(base), 0o755); err != nil {
@@ -61,16 +64,23 @@ func (w *Workspace) ProvisionBase(ctx context.Context, projectID, cloneURL strin
 
 	if cloneURL != "" {
 		// mkdir(base, {recursive:true}) then clone from the project dir with the
-		// base as the destination (workspace.ts:95-102). The BFF passes
-		// `--branch <default>`; the branch is not part of this port's signature,
-		// so the remote's default branch is used.
+		// base as the destination, pinned to the configured default branch
+		// (workspace.ts:95-102).
 		if err := os.MkdirAll(base, 0o755); err != nil {
 			return "", fmt.Errorf("cp: provision base: %w", err)
 		}
-		if _, _, code := runGit(ctx, w.projectDir(projectID), "clone", cloneURL, base); code != 0 {
-			// Network-less fallback: a usable empty repo so the rest of the flow
-			// works (workspace.ts:103-107).
-			if err := initEmpty(ctx, base, "main"); err != nil {
+		args := []string{"clone"}
+		if branch != "" {
+			args = append(args, "--branch", branch)
+		}
+		args = append(args, cloneURL, base)
+		if _, _, code := runGit(ctx, w.projectDir(projectID), args...); code != 0 {
+			// Network-less fallback: a usable empty repo on the requested branch
+			// so the rest of the flow works (workspace.ts:103-107).
+			if branch == "" {
+				branch = "main"
+			}
+			if err := initEmpty(ctx, base, branch); err != nil {
 				return "", err
 			}
 		}
