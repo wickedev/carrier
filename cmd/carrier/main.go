@@ -133,9 +133,23 @@ var newGeminiEngine = func() (engine.Engine, error) {
 	return eng, nil
 }
 
+// dataDir returns the durable data root. CARRIER_DATA_DIR wins; otherwise it
+// falls back to the legacy os.TempDir()/carrier location, which does not
+// survive reboots — hence the warning.
+func dataDir() string {
+	dir := os.Getenv("CARRIER_DATA_DIR")
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "carrier")
+		fmt.Fprintf(os.Stderr, "carrier: CARRIER_DATA_DIR not set; data lives in temp dir %s — set CARRIER_DATA_DIR for durable deployments\n", dir)
+	}
+	return dir
+}
+
 // buildRuntime assembles the shared Store, Engine, Executor, and durable Memory.
 func buildRuntime() (*runtime, error) {
-	st, err := store.NewFileStore(filepath.Join(os.TempDir(), "carrier", "sessions"))
+	dir := dataDir()
+	fmt.Fprintf(os.Stderr, "carrier: data dir %s\n", dir)
+	st, err := store.NewFileStore(filepath.Join(dir, "sessions"))
 	if err != nil {
 		return nil, err
 	}
