@@ -1,6 +1,6 @@
 package cp
 
-// Dialect-neutral schema, ported from the BFF bootstrap DDL + MIGRATIONS
+// Postgres schema, ported from the BFF bootstrap DDL + MIGRATIONS
 // (web/apps/bff/src/db/client.ts:12-206) and drizzle schema (db/schema.ts).
 // The MIGRATIONS block is folded into the base DDL (fresh start): account
 // carries password_hash from the beginning, github_user_id is nullable, and
@@ -11,19 +11,19 @@ package cp
 // new (plan 02 Phase U4 step 3): the BFF's UsageStore (usage.ts) was
 // in-memory only — a known gap this table closes (see usage.go).
 //
-// Type conventions (identical SQL runs on SQLite and Postgres):
+// Type conventions (Postgres):
 //   - Primary keys: TEXT ids (as in the BFF — no SERIAL anywhere).
 //   - Timestamps:   TEXT, UTC RFC 3339 (see Now()). No DB-side defaults —
-//     now()/strftime() are not portable, so the application supplies
-//     created_at on insert.
-//   - Booleans:     INTEGER 0/1 in BOTH dialects (Postgres has a real
-//     BOOLEAN, but INTEGER keeps the DDL and every query dialect-neutral;
-//     scan into int/int64 and compare against 0).
+//     now() is kept out of the DDL so the application supplies created_at on
+//     insert (deterministic, matches the BFF).
+//   - Booleans:     INTEGER 0/1 (Postgres has a real BOOLEAN, but INTEGER
+//     keeps the DDL a straight port of the BFF; scan into int/int64 and
+//     compare against 0).
+//   - Floats:       DOUBLE PRECISION (float8) for cost columns, so values
+//     round-trip exactly (REAL/float4 would lose precision on read).
 //
-// Partial unique index syntax (CREATE UNIQUE INDEX … ON t (col) WHERE …) is
-// identical in SQLite (3.8.0+) and Postgres, so no per-dialect split is
-// needed. Statements are separated by ';' and must not contain literal
-// semicolons or SQL comments (bootstrap splits on ';').
+// Statements are separated by ';' and must not contain literal semicolons or
+// SQL comments (bootstrap splits on ';').
 const ddl = `
 CREATE TABLE IF NOT EXISTS account (
   id TEXT PRIMARY KEY,
@@ -213,7 +213,7 @@ CREATE TABLE IF NOT EXISTS usage (
   model TEXT NOT NULL DEFAULT '',
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
-  cost_usd REAL NOT NULL DEFAULT 0,
+  cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_org_created_idx
@@ -228,7 +228,7 @@ CREATE TABLE IF NOT EXISTS run (
   created_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT,
-  cost_usd REAL,
+  cost_usd DOUBLE PRECISION,
   outcome_json TEXT,
   automation_id TEXT
 );

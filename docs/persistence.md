@@ -7,15 +7,16 @@ The governing requirement is `.kiro/specs/carrier/requirements.md` Requirement
 8 ("Persistence & checkpoint"), in particular **8.6: runtime instances are
 stateless — durable state lives in the `Store`, not in instance memory**. The
 unified server extends the same rule to the control plane: everything worth
-keeping is in the session log store or the control-plane database, both under
-`$CARRIER_DATA_DIR` by default (see `docs/architecture.md`).
+keeping is in the session log store (file-based, under `$CARRIER_DATA_DIR`) or
+the control-plane database (**Postgres, required** — see `DATABASE_URL` below
+and `docs/architecture.md`).
 
 ## Survives a restart
 
 | State | Where | How it comes back |
 |---|---|---|
 | Conversation history | session log store (`$CARRIER_DATA_DIR/sessions`, append-only JSONL + index) | log replay to the most recent checkpoint when the session is resumed; replacement records make the replayed context byte-identical for prompt-cache stability |
-| Session rows (title, status, project binding) | control-plane DB (`carrier.db` / Postgres) | read directly; `GET /api/projects/:id/sessions` lists them immediately after boot |
+| Session rows (title, status, project binding) | control-plane DB (Postgres) | read directly; `GET /api/projects/:id/sessions` lists them immediately after boot |
 | A dead session's ability to continue | both of the above | **resume-on-demand**: the first input after a restart rebuilds a Flight for the same sid from the Store, over the same working copy (singleflight-coalesced) — no manual step |
 | Run history | `run` table | `GET /api/projects/:id/runs`, `GET /api/runs/:id` |
 | Configuration (agents, skills, MCP, context, hooks, env, model params, permission rules) | `config_*` / `permission_rule` tables; secret env values AES-256-GCM-encrypted at rest | assembled into session options on every session create/resume |
@@ -39,8 +40,8 @@ keeping is in the session log store or the control-plane database, both under
 
 | Variable | Meaning | Default when unset |
 |---|---|---|
-| `CARRIER_DATA_DIR` | root of all durable state (`sessions/`, `carrier.db`, `workspaces/`, `plugins/`) | `os.TempDir()/carrier` + a startup warning — **not durable** |
-| `DATABASE_URL` | control-plane DB. Dual interpretation: unset → embedded SQLite file `$CARRIER_DATA_DIR/carrier.db`; `postgres://` (or `postgresql://`) → external Postgres | embedded SQLite |
+| `CARRIER_DATA_DIR` | root of the file-based durable state (`sessions/`, `workspaces/`, `plugins/`) — **not** the control-plane DB, which is Postgres | `os.TempDir()/carrier` + a startup warning — **not durable** |
+| `DATABASE_URL` | control-plane DB — **required**. Must be a `postgres://` (or `postgresql://`) URL; SQLite is not supported. The server refuses to boot if unset | none — startup fails |
 | `WORKSPACE_ROOT` | project bases + per-session working copies | `$CARRIER_DATA_DIR/workspaces` |
 | `PLUGIN_ARTIFACTS_ROOT` | content-addressed plugin WASM store written by the `/api` marketplace | `$CARRIER_DATA_DIR/plugins` |
 | `CARRIER_PLUGIN_CACHE` | where the runtime's WASM loader reads plugins by digest; point it at the artifact store to make published plugins loadable | plugins disabled |
@@ -54,9 +55,9 @@ keeping is in the session log store or the control-plane database, both under
 
 ## Operational summary
 
-A stateless deploy is: run the binary with `CARRIER_DATA_DIR` on a durable
-volume (or `DATABASE_URL` pointing at Postgres plus durable session/workspace
-directories), and restart freely. Sessions list again immediately, the first
+A stateless deploy is: run the binary with `DATABASE_URL` pointing at Postgres
+(required) and `CARRIER_DATA_DIR` on a durable volume for the session log and
+workspaces, and restart freely. Sessions list again immediately, the first
 input to each session transparently resumes it, run and usage history are
 intact; anything that was mid-flight (turns, background jobs, approval waits,
 SSE connections) restarts from its last durable point rather than resuming

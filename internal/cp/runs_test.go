@@ -8,7 +8,7 @@ import (
 func strPtr(s string) *string { return &s }
 
 func TestRunCRUD(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 
 		// Create with defaults: status → queued, created_at → Now().
@@ -86,7 +86,7 @@ func TestRunCRUD(t *testing.T) {
 }
 
 func TestListRuns(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 		seed := []Run{
 			{ID: "r-1", ProjectID: "p-1", TriggerSource: TriggerManual, Status: RunSucceeded, CreatedAt: "2026-07-08T00:00:01Z"},
@@ -132,7 +132,7 @@ func TestListRuns(t *testing.T) {
 }
 
 func TestSetRunStatusTransitions(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 		if err := db.CreateRun(ctx, Run{ID: "r-1", ProjectID: "p-1", TriggerSource: TriggerManual}); err != nil {
 			t.Fatalf("CreateRun: %v", err)

@@ -6,7 +6,7 @@ import (
 )
 
 func TestWebhookSourceCRUD(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 
 		// Create with defaults: created_at → Now(); org-scoped (nil project).
@@ -67,7 +67,7 @@ func TestWebhookSourceCRUD(t *testing.T) {
 }
 
 func TestAutomationCRUD(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 
 		if err := db.CreateAutomation(ctx, Automation{
@@ -145,7 +145,7 @@ func TestAutomationCRUD(t *testing.T) {
 }
 
 func TestDeliveryCRUDAndDedup(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 
 		// In-window delivery (dedup should find it).
@@ -240,7 +240,7 @@ func TestDeliveryCRUDAndDedup(t *testing.T) {
 }
 
 func TestAPIKeyCRUD(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 
 		if err := db.CreateAPIKey(ctx, APIKey{

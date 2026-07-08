@@ -1,0 +1,54 @@
+# Minimal, runnable local stack: the carrier server + a Postgres database.
+#
+#   docker compose up --build
+#
+# The control plane is Postgres-only (SQLite was removed). The pgvector image is
+# used so the Context Engine's `CREATE EXTENSION vector` (plan 04 phase 3) works
+# without swapping the image later.
+#
+# Set ANTHROPIC_API_KEY (and any auth secrets) in a .env file next to this file;
+# compose loads it automatically.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: carrier
+      POSTGRES_PASSWORD: carrier
+      POSTGRES_DB: carrier
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U carrier -d carrier"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  carrier:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CARRIER_ADDR: ":8080"
+      # Postgres is REQUIRED — the server refuses to boot without a postgres:// URL.
+      DATABASE_URL: postgres://carrier:carrier@postgres:5432/carrier?sslmode=disable
+      # Session log store + workspaces + plugin artifacts (file-based, NOT the DB).
+      CARRIER_DATA_DIR: /data
+      # Pass through the LLM + auth secrets from the host/.env (blank if unset).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      CARRIER_TOKEN: ${CARRIER_TOKEN:-}
+      CARRIER_COOKIE_SECRET: ${CARRIER_COOKIE_SECRET:-}
+      CONFIG_SECRET_KEY: ${CONFIG_SECRET_KEY:-}
+    volumes:
+      - carrierdata:/data
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:
+  carrierdata:

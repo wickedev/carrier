@@ -73,7 +73,7 @@ cron grammar, and the no-retry contract.
 | `cmd/carrier` | entrypoint: wires everything below, owns env resolution and the root mux |
 | `internal/server` | runtime HTTP surface (`/v1`): session lifecycle, input, interrupt, approvals, SSE hub with per-session fan-out and history replay |
 | `internal/api` | browser control plane (`/api`): cookie auth, authz (membership roles), orgs/projects/sessions/runs routes, config assembly, plugin marketplace + ed25519 attestation, usage; also the trigger layer — `/v1/webhooks/*` ingress, the async delivery router, the cron scheduler, and the `/v1/runs` api-key surface |
-| `internal/cp` | control-plane store: `database/sql` over embedded SQLite (modernc) or Postgres (pgx), idempotent boot-time DDL, plus `Workspace` (project base provisioning + per-session working-copy forks) |
+| `internal/cp` | control-plane store: `database/sql` over Postgres (pgx; the `pgvector/pgvector` image is recommended for the Context Engine), idempotent boot-time DDL, plus `Workspace` (project base provisioning + per-session working-copy forks) |
 | `internal/store` | runtime session log: append-only JSONL per session + a `SessionMeta` index; the durable half of every Flight |
 | `internal/webui` | the embedded SPA and its fallback router |
 | `internal/flight`, `internal/tower`, `internal/engine`, `internal/tool`, `internal/bay`, … | the agent runtime itself — see the top-level `README.md` layout table |
@@ -85,28 +85,39 @@ Everything durable defaults under one root, `$CARRIER_DATA_DIR`:
 ```
 $CARRIER_DATA_DIR/
   sessions/      runtime session log store (index.json + per-session JSONL logs)
-  carrier.db     control-plane SQLite database (unless DATABASE_URL is set)
   workspaces/    project bases + per-session working copies (unless WORKSPACE_ROOT)
   plugins/       content-addressed plugin WASM artifacts, "sha256-<hex>" filenames
                  (unless PLUGIN_ARTIFACTS_ROOT)
 ```
 
-If `CARRIER_DATA_DIR` is unset the server falls back to `os.TempDir()/carrier`
-and logs a warning — fine for a scratch run, not durable.
+The control-plane database is **not** here — it lives in Postgres (see
+`DATABASE_URL` below). If `CARRIER_DATA_DIR` is unset the server falls back to
+`os.TempDir()/carrier` and logs a warning — fine for a scratch run, not durable.
 
-## DATABASE_URL dual mode
+## DATABASE_URL — Postgres required
 
-`internal/cp.Open` accepts either form:
+The control-plane store is **Postgres-only**; SQLite has been removed (runtime
+and tests). `DATABASE_URL` is **required** and `internal/cp.Open` accepts only a
+`postgres://` (or `postgresql://`) URL — any other value (including empty)
+fails startup with a clear error. The `pgvector/pgvector:pg17` image is
+recommended so the Context Engine's `CREATE EXTENSION vector` (plan 04) works
+without swapping images; `docker-compose.yml` at the repo root wires exactly
+this (a `carrier` service + a healthchecked `postgres` service on that image).
 
-- **unset / a file path** → embedded SQLite at `$CARRIER_DATA_DIR/carrier.db`
-  (modernc.org/sqlite, CGO-free; WAL + busy_timeout + foreign keys). The
-  default; zero external dependencies.
-- **`postgres://` / `postgresql://`** → external Postgres via pgx's
-  `database/sql` driver.
+The schema (`internal/cp/schema.go`, all-TEXT primary keys, RFC3339 TEXT
+timestamps) is bootstrapped idempotently on every open via pgx's `database/sql`
+driver.
 
-The schema is dialect-neutral (`internal/cp/schema.go`, all-TEXT primary keys,
-RFC3339 TEXT timestamps) and bootstrapped idempotently on every open; dialect
-differences are confined to placeholder rebinding.
+### Tests require Docker
+
+Control-plane tests (`internal/cp`, `internal/api`) spin up a throwaway
+`pgvector/pgvector:pg17` container via **testcontainers-go**
+(`internal/cptest`), one per test binary, and hand each test its own
+freshly-created database for isolation. Running them therefore requires a
+working Docker daemon. If Docker is unavailable, set `TEST_DATABASE_URL` to a
+reachable base `postgres://` URL and the harness will create/drop its per-test
+databases there instead; with neither, the DB-backed tests skip. testcontainers
+is a test-only dependency — it is never linked into the `cmd/carrier` binary.
 
 ## Session identity invariant
 

@@ -2,10 +2,10 @@
 // projects, sessions, configuration layers, and the plugin marketplace —
 // the data model ported from the TS BFF (web/apps/bff/src/db/client.ts).
 //
-// The store is plain database/sql over one of two drivers: embedded SQLite
-// (modernc.org/sqlite, CGO-free) by default, or external Postgres
-// (github.com/jackc/pgx/v5/stdlib) when the URL says so. The schema is
-// bootstrapped idempotently on every Open, mirroring the BFF's
+// The store is plain database/sql over Postgres (github.com/jackc/pgx/v5/stdlib).
+// Postgres is required: SQLite is not supported, so the store is a single
+// pgvector-capable path (the Context Engine, plan 04 phase 3, builds on it).
+// The schema is bootstrapped idempotently on every Open, mirroring the BFF's
 // CREATE TABLE IF NOT EXISTS behavior, so first boot and tests need no
 // migration files.
 package cp
@@ -17,87 +17,27 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib" // database/sql driver "pgx"
-	_ "modernc.org/sqlite"             // database/sql driver "sqlite"
 )
 
-// Dialect identifies which SQL dialect the DB speaks. Dialect differences are
-// kept to two places: placeholder style (see Rebind) and nothing else — the
-// schema in schema.go is dialect-neutral.
-type Dialect int
-
-const (
-	DialectSQLite Dialect = iota
-	DialectPostgres
-)
-
-// String returns the dialect name for logs and test output.
-func (d Dialect) String() string {
-	switch d {
-	case DialectPostgres:
-		return "postgres"
-	default:
-		return "sqlite"
-	}
-}
-
-// DB is a control-plane database handle: an *sql.DB plus the dialect it was
-// opened with.
+// DB is a control-plane database handle: an *sql.DB over a Postgres connection.
 type DB struct {
 	*sql.DB
-	dialect Dialect
 }
 
-// Dialect reports which dialect this handle speaks.
-func (d *DB) Dialect() Dialect { return d.dialect }
-
-// sqlitePragmas is appended to every SQLite DSN. modernc.org/sqlite documents
-// the `_pragma=<name>(<value>)` query parameter in driver.go (v1.53.0, Open
-// doc comment): "Each value will be run as a 'PRAGMA ...' statement (with the
-// PRAGMA keyword added for you)" — applied per pool connection, which is what
-// per-connection pragmas like foreign_keys require. The driver splits the DSN
-// at '?' even for plain paths and ":memory:" (conn.go newConn), so the params
-// may be appended to any DSN form.
-const sqlitePragmas = "_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
-
-// Open opens the control-plane database and bootstraps the schema.
+// Open opens the control-plane Postgres database and bootstraps the schema.
 //
-// URL forms:
-//   - "postgres://…" or "postgresql://…" — external Postgres via pgx stdlib.
-//   - anything else — a SQLite DSN: a filesystem path, a "file:" URI, or
-//     ":memory:" (tests). Path resolution (e.g. defaulting to the data dir)
-//     belongs to cmd wiring, so an empty string is an error here.
+// databaseURL must be a "postgres://" or "postgresql://" URL. Any other value
+// (including the empty string) is rejected: SQLite and other drivers are not
+// supported — Postgres is required.
 func Open(databaseURL string) (*DB, error) {
-	if databaseURL == "" {
-		return nil, fmt.Errorf("cp: empty database URL (caller must pass a SQLite path or a postgres:// URL)")
+	if !strings.HasPrefix(databaseURL, "postgres://") && !strings.HasPrefix(databaseURL, "postgresql://") {
+		return nil, fmt.Errorf("cp: DATABASE_URL must be a postgres:// URL")
 	}
-	if strings.HasPrefix(databaseURL, "postgres://") || strings.HasPrefix(databaseURL, "postgresql://") {
-		return open("pgx", databaseURL, DialectPostgres, 0)
-	}
-
-	dsn := databaseURL
-	if strings.Contains(dsn, "?") {
-		dsn += "&" + sqlitePragmas
-	} else {
-		dsn += "?" + sqlitePragmas
-	}
-	// A pure in-memory SQLite database is private to its connection: with a
-	// pool >1, each conn would see a different empty database. Cap the pool.
-	maxConns := 0
-	if strings.Contains(databaseURL, ":memory:") || strings.Contains(databaseURL, "mode=memory") {
-		maxConns = 1
-	}
-	return open("sqlite", dsn, DialectSQLite, maxConns)
-}
-
-func open(driver, dsn string, dialect Dialect, maxConns int) (*DB, error) {
-	sdb, err := sql.Open(driver, dsn)
+	sdb, err := sql.Open("pgx", databaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("cp: open %s: %w", dialect, err)
+		return nil, fmt.Errorf("cp: open postgres: %w", err)
 	}
-	if maxConns > 0 {
-		sdb.SetMaxOpenConns(maxConns)
-	}
-	db := &DB{DB: sdb, dialect: dialect}
+	db := &DB{DB: sdb}
 	if err := db.bootstrap(); err != nil {
 		sdb.Close()
 		return nil, err
@@ -125,9 +65,8 @@ var additiveColumns = []addColumn{
 }
 
 // migrate applies additive column migrations. It introspects the live schema
-// per dialect (SQLite has no ALTER TABLE ADD COLUMN IF NOT EXISTS) and only
-// ALTERs when the column is absent, so it is safe on both fresh and existing
-// databases.
+// (information_schema) and only ALTERs when the column is absent, so it is safe
+// on both fresh and existing databases.
 func (d *DB) migrate() error {
 	for _, m := range additiveColumns {
 		has, err := d.hasColumn(m.table, m.column)
@@ -144,16 +83,10 @@ func (d *DB) migrate() error {
 	return nil
 }
 
-// hasColumn reports whether table.column exists, using each dialect's schema
-// introspection (SQLite pragma_table_info vs Postgres information_schema).
+// hasColumn reports whether table.column exists, via Postgres schema
+// introspection (information_schema.columns).
 func (d *DB) hasColumn(table, column string) (bool, error) {
-	var q string
-	switch d.dialect {
-	case DialectPostgres:
-		q = `SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?`
-	default:
-		q = `SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`
-	}
+	q := `SELECT COUNT(*) FROM information_schema.columns WHERE table_name = ? AND column_name = ?`
 	var n int
 	if err := d.QueryRow(d.Rebind(q), table, column).Scan(&n); err != nil {
 		return false, err
@@ -180,7 +113,7 @@ func (d *DB) bootstrap() error {
 
 // Now returns the canonical timestamp representation for the schema's TEXT
 // timestamp columns: UTC RFC 3339 with sub-second precision. RFC 3339 sorts
-// lexicographically, so TEXT comparisons order correctly in both dialects.
+// lexicographically, so TEXT comparisons order correctly.
 func Now() string {
 	return time.Now().UTC().Format(time.RFC3339Nano)
 }
