@@ -12,21 +12,61 @@ cd "$ROOT"
 # ── Ports (override via env) ─────────────────────────────────────────────────
 WEB_PORT="${WEB_PORT:-35173}"         # vite dev server (default 5173 → 35173)
 CARRIER_PORT="${CARRIER_PORT:-39099}" # unified carrier server (default 8080 → 39099)
+DB_PORT="${DB_PORT:-35432}"           # dev Postgres (default 5432 → 35432)
 CARRIER_TOKEN="${CARRIER_TOKEN:-dev-carrier-token}"
 
 # Seeded dev login (email/password) so you can sign in immediately.
 DEV_USER_EMAIL="${DEV_USER_EMAIL:-dev@carrier.local}"
 DEV_USER_PASSWORD="${DEV_USER_PASSWORD:-carrierdev}"
 
-# Persistent dev state (control-plane SQLite, session store, workspaces,
-# plugin artifacts) — all under CARRIER_DATA_DIR, no separate database.
+# Persistent dev state (session store, workspaces, plugin artifacts) under
+# CARRIER_DATA_DIR; the control-plane DB is Postgres (below), not embedded.
 DEV_DIR="$ROOT/.carrier-dev"
 DATA_DIR="$DEV_DIR/data"
 mkdir -p "$DATA_DIR" "$DEV_DIR/bin"
 
-# Optional: source a root .env (e.g. real GitHub App creds) if present.
+# Optional: source a root .env (e.g. real GitHub App creds, a real DATABASE_URL)
+# if present.
 if [ -f "$ROOT/.env" ]; then
   set -a; . "$ROOT/.env"; set +a
+fi
+
+# ── Control-plane Postgres (pgvector) ────────────────────────────────────────
+# Carrier requires a postgres:// DATABASE_URL (SQLite was removed). If the env
+# (or .env) already provides one, use it as-is. Otherwise spin up a disposable
+# pgvector container for dev, reused across restarts; `make clean` removes it.
+PG_CONTAINER="carrier-dev-pg"
+if [ -z "${DATABASE_URL:-}" ]; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "✗ DATABASE_URL is unset and docker is not installed." >&2
+    echo "  Start a Postgres (pgvector) and export DATABASE_URL, e.g.:" >&2
+    echo "  export DATABASE_URL=postgres://carrier:carrier@localhost:5432/carrier?sslmode=disable" >&2
+    exit 1
+  fi
+  if [ -z "$(docker ps -q -f "name=^${PG_CONTAINER}$" 2>/dev/null)" ]; then
+    if [ -n "$(docker ps -aq -f "name=^${PG_CONTAINER}$" 2>/dev/null)" ]; then
+      echo "▸ starting existing dev Postgres container (${PG_CONTAINER})"
+      docker start "$PG_CONTAINER" >/dev/null
+    else
+      echo "▸ launching dev Postgres (pgvector/pgvector:pg17) on :${DB_PORT}"
+      docker run -d --name "$PG_CONTAINER" \
+        -e POSTGRES_USER=carrier -e POSTGRES_PASSWORD=carrier -e POSTGRES_DB=carrier \
+        -p "${DB_PORT}:5432" -v carrier-dev-pgdata:/var/lib/postgresql/data \
+        pgvector/pgvector:pg17 >/dev/null
+    fi
+  else
+    echo "▸ reusing running dev Postgres container (${PG_CONTAINER})"
+  fi
+  echo -n "▸ waiting for Postgres to accept connections"
+  for _ in $(seq 1 30); do
+    if docker exec "$PG_CONTAINER" pg_isready -U carrier -d carrier >/dev/null 2>&1; then
+      echo " — ready"; break
+    fi
+    echo -n "."; sleep 1
+  done
+  export DATABASE_URL="postgres://carrier:carrier@localhost:${DB_PORT}/carrier?sslmode=disable"
+else
+  echo "▸ using DATABASE_URL from env"
 fi
 
 kill_port() {
@@ -71,6 +111,7 @@ echo "▸ carrier  → http://localhost:${CARRIER_PORT}"
 # satisfied and the runtime is never reachable by other hosts.
 CARRIER_ADDR="127.0.0.1:${CARRIER_PORT}" \
 CARRIER_TOKEN="$CARRIER_TOKEN" \
+DATABASE_URL="$DATABASE_URL" \
 CARRIER_DATA_DIR="$DATA_DIR" \
 CARRIER_COOKIE_SECRET="${CARRIER_COOKIE_SECRET:-carrier-dev-cookie-secret}" \
 DEV_USER_EMAIL="$DEV_USER_EMAIL" \
@@ -82,9 +123,10 @@ ANTHROPIC_API_KEY="${ANTHROPIC_API_KEY:-}" \
 # ANTHROPIC_BASE_URL (optional proxy) flows through from the env / sourced .env
 # above; we deliberately do NOT set it inline, so when it's unset the SDK keeps
 # its default endpoint instead of receiving an empty base URL.
-# Workspaces, the control-plane DB, and plugin artifacts all default into
-# CARRIER_DATA_DIR ($DATA_DIR/{workspaces,carrier.db,plugins}); CARRIER_PLUGIN_CACHE
-# points the wasm loader at the same artifact store the /api marketplace writes.
+# The control-plane lives in Postgres (DATABASE_URL); workspaces, the session
+# log, and plugin artifacts default into CARRIER_DATA_DIR
+# ($DATA_DIR/{workspaces,sessions,plugins}); CARRIER_PLUGIN_CACHE points the
+# wasm loader at the same artifact store the /api marketplace writes.
 PIDS+=("$!")
 
 # ── Web (Vite; proxies /api and /v1 → the Go server) ─────────────────────────

@@ -8,9 +8,10 @@
 #   make clean   remove local dev state (.carrier-dev).
 #
 # Ports (override on the command line, e.g. `make dev WEB_PORT=45173`):
-#   web      35173   carrier  39099
-# The control-plane database is embedded SQLite (persisted under
-# .carrier-dev/data) — there is no separate database port.
+#   web      35173   carrier  39099   postgres  35432
+# The control-plane database is Postgres. `make dev` launches a disposable
+# pgvector container (carrier-dev-pg) unless DATABASE_URL is already set;
+# `make clean` removes it. Requires Docker (or export your own DATABASE_URL).
 
 WEB_PORT     ?= 35173
 CARRIER_PORT ?= 39099
@@ -41,3 +42,7 @@ kill:
 clean: kill
 	@rm -rf .carrier-dev
 	@echo "▸ removed .carrier-dev"
+	@if command -v docker >/dev/null 2>&1; then \
+	  docker rm -f carrier-dev-pg >/dev/null 2>&1 && echo "▸ removed dev Postgres container" || true; \
+	  docker volume rm carrier-dev-pgdata >/dev/null 2>&1 && echo "▸ removed dev Postgres volume" || true; \
+	fi
