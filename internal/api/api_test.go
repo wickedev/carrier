@@ -14,13 +14,15 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/wickedev/carrier/internal/cp"
+	"github.com/wickedev/carrier/internal/cptest"
 )
 
-// newTestAPI opens an in-memory cp DB, builds the API, seeds the dev user,
-// and serves the handler over httptest.
+// newTestAPI opens a fresh, isolated Postgres cp DB (a uniquely-named database
+// on the shared test container), builds the API, seeds the dev user, and serves
+// the handler over httptest.
 func newTestAPI(t *testing.T, cfg Config) (*API, *httptest.Server) {
 	t.Helper()
-	db, err := cp.Open(":memory:")
+	db, err := cp.Open(cptest.FreshDB(t))
 	if err != nil {
 		t.Fatalf("cp.Open: %v", err)
 	}
@@ -211,7 +213,7 @@ func TestForgedCookieWrongSecretRejected(t *testing.T) {
 	_, ts := newTestAPI(t, devConfig())
 	// Seal a value under a DIFFERENT secret (an attacker who knows the format
 	// but not the secret).
-	db2, err := cp.Open(":memory:")
+	db2, err := cp.Open(cptest.FreshDB(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +458,7 @@ func TestPasswordHashFormatAndVerify(t *testing.T) {
 }
 
 func TestSessionSealExpiry(t *testing.T) {
-	db, err := cp.Open(":memory:")
+	db, err := cp.Open(cptest.FreshDB(t))
 	if err != nil {
 		t.Fatal(err)
 	}

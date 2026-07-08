@@ -14,7 +14,7 @@ func recordOK(t *testing.T, db *DB, r UsageRecord) {
 }
 
 func TestUsageRecordAndAggregate(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 		recordOK(t, db, UsageRecord{
 			ID: "u1", OrgID: "o1", ProjectID: "p1", SessionID: "s1",
@@ -75,7 +75,7 @@ func TestUsageRecordAndAggregate(t *testing.T) {
 // source metric is cumulative — re-recording must REPLACE the session's row,
 // never double-count it.
 func TestUsageRecordIsUpsertPerSession(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 		recordOK(t, db, UsageRecord{
 			ID: "u1", OrgID: "o1", ProjectID: "p1", SessionID: "s1",
@@ -104,7 +104,7 @@ func TestUsageRecordIsUpsertPerSession(t *testing.T) {
 }
 
 func TestUsageRecordValidation(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		ctx := context.Background()
 		if err := db.RecordSessionUsage(ctx, UsageRecord{ID: "x", SessionID: "s"}); err == nil {
 			t.Error("missing org/project accepted")

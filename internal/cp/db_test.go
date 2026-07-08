@@ -4,44 +4,25 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
-	"path/filepath"
 	"testing"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/wickedev/carrier/internal/cptest"
 )
 
-// forEachDialect runs fn against an in-memory SQLite DB and, when
-// TEST_DATABASE_URL is set, against that Postgres database too (skipped
-// otherwise). The Postgres tables are cleared first so reruns are
-// deterministic against a persistent database.
-func forEachDialect(t *testing.T, fn func(t *testing.T, db *DB)) {
+// withDB opens a fresh, isolated Postgres database (a uniquely-named database
+// on the shared test container, dropped when the test ends) and runs fn against
+// it. Replaces the old dual-dialect helper: SQLite is gone, Postgres is the
+// only backend.
+func withDB(t *testing.T, fn func(t *testing.T, db *DB)) {
 	t.Helper()
-
-	t.Run("sqlite", func(t *testing.T) {
-		db, err := Open(":memory:")
-		if err != nil {
-			t.Fatalf("Open(:memory:) = %v", err)
-		}
-		defer db.Close()
-		fn(t, db)
-	})
-
-	t.Run("postgres", func(t *testing.T) {
-		url := os.Getenv("TEST_DATABASE_URL")
-		if url == "" {
-			t.Skip("TEST_DATABASE_URL not set")
-		}
-		db, err := Open(url)
-		if err != nil {
-			t.Fatalf("Open(%q) = %v", url, err)
-		}
-		defer db.Close()
-		for _, table := range []string{"api_key", "delivery", "automation", "webhook_source", "run", "membership", "org", "account"} {
-			if _, err := db.Exec("DELETE FROM " + table); err != nil {
-				t.Fatalf("clear %s: %v", table, err)
-			}
-		}
-		fn(t, db)
-	})
+	db, err := Open(cptest.FreshDB(t))
+	if err != nil {
+		t.Fatalf("Open test db: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	fn(t, db)
 }
 
 func TestOpenEmptyURL(t *testing.T) {
@@ -50,42 +31,21 @@ func TestOpenEmptyURL(t *testing.T) {
 	}
 }
 
-func TestOpenSQLitePragmas(t *testing.T) {
-	db, err := Open(filepath.Join(t.TempDir(), "carrier.db"))
-	if err != nil {
-		t.Fatalf("Open = %v", err)
-	}
-	defer db.Close()
-	if got := db.Dialect(); got != DialectSQLite {
-		t.Fatalf("Dialect() = %v, want sqlite", got)
-	}
-
-	tests := []struct {
-		pragma string
-		want   string
-	}{
-		{"journal_mode", "wal"},
-		{"busy_timeout", "5000"},
-		{"foreign_keys", "1"},
-	}
-	for _, tt := range tests {
-		var got string
-		if err := db.QueryRow("PRAGMA " + tt.pragma).Scan(&got); err != nil {
-			t.Fatalf("PRAGMA %s: %v", tt.pragma, err)
-		}
-		if got != tt.want {
-			t.Errorf("PRAGMA %s = %q, want %q", tt.pragma, got, tt.want)
+func TestOpenRejectsNonPostgresURL(t *testing.T) {
+	for _, url := range []string{"carrier.db", "/tmp/carrier.db", "file:carrier.db", "mysql://x"} {
+		if _, err := Open(url); err == nil {
+			t.Errorf("Open(%q) = nil error, want a postgres-required error", url)
 		}
 	}
 }
 
-// TestBootstrapIdempotent reopens the same database file: the second Open
-// must re-run the CREATE TABLE IF NOT EXISTS bootstrap without error and
-// without losing data.
+// TestBootstrapIdempotent reopens the same database: the second Open must
+// re-run the CREATE TABLE IF NOT EXISTS bootstrap without error and without
+// losing data.
 func TestBootstrapIdempotent(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "carrier.db")
+	url := cptest.FreshDB(t)
 
-	db, err := Open(path)
+	db, err := Open(url)
 	if err != nil {
 		t.Fatalf("first Open = %v", err)
 	}
@@ -99,7 +59,7 @@ func TestBootstrapIdempotent(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	db, err = Open(path)
+	db, err = Open(url)
 	if err != nil {
 		t.Fatalf("second Open = %v", err)
 	}
@@ -114,7 +74,7 @@ func TestBootstrapIdempotent(t *testing.T) {
 }
 
 func TestCRUDSmoke(t *testing.T) {
-	forEachDialect(t, func(t *testing.T, db *DB) {
+	withDB(t, func(t *testing.T, db *DB) {
 		now := Now()
 
 		if _, err := db.Exec(
@@ -193,7 +153,7 @@ func TestPartialUniqueEmailIndex(t *testing.T) {
 	}
 
 	t.Run("rejects second password account with same email", func(t *testing.T) {
-		forEachDialect(t, func(t *testing.T, db *DB) {
+		withDB(t, func(t *testing.T, db *DB) {
 			if err := insert(db, "pw-1", nil, "a", "dup@example.com", "scrypt$aa$bb"); err != nil {
 				t.Fatalf("first password account: %v", err)
 			}
@@ -204,7 +164,7 @@ func TestPartialUniqueEmailIndex(t *testing.T) {
 	})
 
 	t.Run("leaves GitHub accounts (null password hash) unconstrained", func(t *testing.T) {
-		forEachDialect(t, func(t *testing.T, db *DB) {
+		withDB(t, func(t *testing.T, db *DB) {
 			for i, gh := range []string{"gh-1", "gh-2"} {
 				if err := insert(db, fmt.Sprintf("gh-acc-%d", i), gh, gh, "shared@example.com", nil); err != nil {
 					t.Fatalf("github account %s: %v", gh, err)
@@ -224,22 +184,17 @@ func TestPartialUniqueEmailIndex(t *testing.T) {
 }
 
 func TestRebind(t *testing.T) {
-	sqlite := &DB{dialect: DialectSQLite}
-	pg := &DB{dialect: DialectPostgres}
-
+	db := &DB{}
 	tests := []struct {
-		in, wantPG string
+		in, want string
 	}{
 		{"SELECT 1", "SELECT 1"},
 		{"SELECT * FROM t WHERE a = ?", "SELECT * FROM t WHERE a = $1"},
 		{"INSERT INTO t (a, b, c) VALUES (?, ?, ?)", "INSERT INTO t (a, b, c) VALUES ($1, $2, $3)"},
 	}
 	for _, tt := range tests {
-		if got := sqlite.Rebind(tt.in); got != tt.in {
-			t.Errorf("sqlite Rebind(%q) = %q, want unchanged", tt.in, got)
-		}
-		if got := pg.Rebind(tt.in); got != tt.wantPG {
-			t.Errorf("postgres Rebind(%q) = %q, want %q", tt.in, got, tt.wantPG)
+		if got := db.Rebind(tt.in); got != tt.want {
+			t.Errorf("Rebind(%q) = %q, want %q", tt.in, got, tt.want)
 		}
 	}
 }
@@ -248,12 +203,12 @@ func TestRebind(t *testing.T) {
 // Open — CREATE TABLE IF NOT EXISTS cannot add it, so migrate() must. Simulates
 // an existing deployment upgrading into plan 03 phase 1.
 func TestMigrateAddsAutomationIDToLegacyRun(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "carrier.db")
+	url := cptest.FreshDB(t)
 
 	// Hand-build a legacy run table WITHOUT automation_id, then a bootstrap
 	// no-ops over it (IF NOT EXISTS), leaving the old shape — the exact upgrade
 	// scenario.
-	raw, err := sql.Open("sqlite", path+"?"+sqlitePragmas)
+	raw, err := sql.Open("pgx", url)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +226,7 @@ func TestMigrateAddsAutomationIDToLegacyRun(t *testing.T) {
 	raw.Close()
 
 	// Open runs bootstrap (no-op on run) then migrate (adds the column).
-	db, err := Open(path)
+	db, err := Open(url)
 	if err != nil {
 		t.Fatalf("Open (upgrade): %v", err)
 	}
@@ -293,7 +248,7 @@ func TestMigrateAddsAutomationIDToLegacyRun(t *testing.T) {
 		t.Fatalf("legacy row automation_id = %v, want nil", got.AutomationID)
 	}
 	// migrate is idempotent: a second Open must not error.
-	db2, err := Open(path)
+	db2, err := Open(url)
 	if err != nil {
 		t.Fatalf("Open (second) = %v", err)
 	}

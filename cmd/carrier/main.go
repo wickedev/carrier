@@ -255,17 +255,13 @@ func serve() error {
 	}
 	srv := server.New(tw, factory, rt.store, map[string]string{token: "default"})
 
-	// Control-plane store + browser API (plan 02 Phase U2). DATABASE_URL
-	// selects external Postgres; the default is embedded SQLite in the data
-	// dir. API surface rule: /v1/* machine (bearer, unchanged), /api/* browser
-	// (signed cookie).
+	// Control-plane store + browser API (plan 02 Phase U2). DATABASE_URL is
+	// REQUIRED and must be a postgres:// URL — SQLite is not supported. API
+	// surface rule: /v1/* machine (bearer, unchanged), /api/* browser (signed
+	// cookie).
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dir := dataDir()
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("create data dir: %w", err)
-		}
-		dbURL = filepath.Join(dir, "carrier.db")
+		return fmt.Errorf("DATABASE_URL is required: set it to a postgres:// URL (SQLite is not supported)")
 	}
 	cpdb, err := cp.Open(dbURL)
 	if err != nil {
