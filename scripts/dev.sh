@@ -58,12 +58,20 @@ if [ -z "${DATABASE_URL:-}" ]; then
     echo "▸ reusing running dev Postgres container (${PG_CONTAINER})"
   fi
   echo -n "▸ waiting for Postgres to accept connections"
+  pg_ready=false
   for _ in $(seq 1 30); do
     if docker exec "$PG_CONTAINER" pg_isready -U carrier -d carrier >/dev/null 2>&1; then
-      echo " — ready"; break
+      pg_ready=true; echo " — ready"; break
     fi
     echo -n "."; sleep 1
   done
+  if [ "$pg_ready" != true ]; then
+    echo
+    echo "✗ dev Postgres (${PG_CONTAINER}) did not become ready within 30s — not starting the stack." >&2
+    echo "  last container logs:" >&2
+    docker logs --tail 20 "$PG_CONTAINER" >&2 2>/dev/null || true
+    exit 1
+  fi
   export DATABASE_URL="postgres://carrier:carrier@localhost:${DB_PORT}/carrier?sslmode=disable"
 else
   echo "▸ using DATABASE_URL from env"
